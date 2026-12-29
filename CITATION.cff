@@ -9,6 +9,15 @@ authors:
   - family-names: Kumaran Selvaraj
     given-names: Muthu
     orcid: 'https://orcid.org/0000-0003-1286-6744'
+  - family-names: Forrest
+    given-names: Isaac
+    orcid: 'https://orcid.org/0009-0000-9274-5189'
+  - family-names: Olaee
+    given-names: Abtin
+    orcid: 'https://orcid.org/0009-0001-8298-0940'
+  - family-names: Daum-Lobko
+    given-names: Camille
+    orcid: 'https://orcid.org/0009-0000-6481-7077'
 date-released: 2026-12-28
 repository-code: https://github.com/wirc-sjsu/firebench
 license: Apache-2.0

@@ -7,7 +7,10 @@ name = "firebench"
 version = "0.11.0"
 authors = [
     {name = "Aurélien Costes", email = "aurelien.costes31@gmail.com"},
+    {name = "Muthu Kumaran Selvaraj"},
     {name = "Isaac Forrest", email = "isaac.forrest@sjsu.edu"},
+    {name = "Abtin Olaee"},
+    {name = "Camille Daum-Lobko"},
 ]
 maintainers = [
     {name = "Aurélien Costes", email = "aurelien.costes31@gmail.com"},
