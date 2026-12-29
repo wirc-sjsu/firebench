@@ -6,9 +6,9 @@ build-backend = "hatchling.build"
 name = "firebench"
 version = "0.11.0"
 authors = [
-    {name = "Aurélien Costes", email = "aurelien.costes31@gmail.com"},
+    {name = "Aurélien Costes"},
     {name = "Muthu Kumaran Selvaraj"},
-    {name = "Isaac Forrest", email = "isaac.forrest@sjsu.edu"},
+    {name = "Isaac Forrest"},
     {name = "Abtin Olaee"},
     {name = "Camille Daum-Lobko"},
 ]
