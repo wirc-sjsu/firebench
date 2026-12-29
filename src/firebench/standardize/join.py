@@ -122,9 +122,12 @@ def join_std_files(
         authors = ""
         for fragment in fragments:
             authors = merge_authors(authors, _text(fragment.attrs["created_by"]))
-        out = stack.enter_context(new_std_file(str(partial), authors, overwrite=True))
+        # Replacing a temporary timestamp leaves its previous value in the HDF5 file's raw bytes.
+        created_on = max((_text(f.attrs["created_on"]) for f in fragments), key=_utc)
+        out = stack.enter_context(
+            new_std_file(str(partial), authors, overwrite=True, created_on=created_on)
+        )
         try:
-            out.attrs["created_on"] = max((_text(f.attrs["created_on"]) for f in fragments), key=_utc)
             out.attrs["description"] = description
             _join_root_attributes(fragments, out)
             joined = {path for f in fragments for path in _stations(f) + _streams(f)}

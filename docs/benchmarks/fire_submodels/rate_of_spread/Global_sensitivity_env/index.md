@@ -22,7 +22,7 @@ Environmental variables can be fuel moisture content, terrain slope angle in the
 ## Description of the benchmark
 
 Based on a specific fuel model, the use choose a rate of spread model and the relevant environmental parameters for the rate of spread model.
-Each environmental variable must have a unit attached and a range that will be used to create the Sobol sequence. Units are managed using the [Pint library](https://pint.readthedocs.io/en/stable/) standard. The default unit registry (*i.e.* the list of acceptable units) can be found [here](https://github.com/hgrecco/pint/blob/master/pint/default_en.txt).
+Each environmental variable must have a unit attached and a range that will be used to create the Sobol sequence. Units are managed using the [Pint library](https://pint.readthedocs.io/en/stable/) standard. See [Pint's list of default units](https://pint.readthedocs.io/en/stable/default-units.html) for accepted units.
 
 Then, a Sobol sequence is generated for the environmental parameters according to ranges specified for each variable.
 The number of points in the sequence can be modified using `num_sobol_points`. It is recommended that this value is a power of 2. The number of model calls for `N` points is `N * (2D + 2)`, where `D` is the number of parameters (here D=3, leading to `8N` rate of spread model calls).

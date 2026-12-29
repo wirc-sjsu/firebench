@@ -309,9 +309,12 @@ def test_the_same_fragments_in_any_order_give_the_same_file(tmp_path):
         assert file.attrs["description"] == "joined"
 
 
-def test_fragments_with_the_same_first_sample_are_ordered_by_their_content(tmp_path):
+def test_fragments_with_the_same_first_sample_are_ordered_by_their_content(tmp_path, monkeypatch):
     first = _station_fragment(tmp_path, "a", [0], [1.0], station="station_A")
     second = _station_fragment(tmp_path, "b", [0], [1.0], station="station_B")
+    # Reproduce two joins starting in different minutes without waiting for the wall clock.
+    clock = iter(("2026-08-22T12:08+00:00", "2026-08-22T12:09+00:00"))
+    monkeypatch.setattr("firebench.standardize.files.current_datetime_iso8601", lambda **_: next(clock))
     join_std_files([first, second], str(tmp_path / "ab.h5"))
     join_std_files([second, first], str(tmp_path / "ba.h5"))
     assert (tmp_path / "ab.h5").read_bytes() == (tmp_path / "ba.h5").read_bytes()

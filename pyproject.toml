@@ -66,8 +66,8 @@ Discussions = "https://github.com/wirc-sjsu/firebench/discussions"
 [project.optional-dependencies]
 dev = [
     "bandit",
-    "black",
-    "pylint",
+    "black==25.1.0",
+    "pylint==3.3.7",
     "pytest",
     "pytest-cov",
     "pytest-mock",

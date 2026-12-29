@@ -1577,7 +1577,8 @@ def test_fmc_multirun(tmp_path):
     with new_std_file(str(tmp_path / "obs.h5"), "test") as handle:
         standardize_nfmdb_csv(csv_path, handle, timezone="America/Los_Angeles")
     config = tmp_path / "models.yaml"
-    config.write_text("""case: FMC
+    config.write_text(
+        """case: FMC
 target: ALL
 obs_data: obs.h5
 mae_half_score_pp: 10
@@ -1588,7 +1589,8 @@ models:
     model_output: obs.h5
   - name: second
     model_output: obs.h5
-""")
+"""
+    )
     result = CliRunner().invoke(main, ["multirun", str(config)])
     assert result.exit_code == 0, result.output
     for model in ("first", "second"):

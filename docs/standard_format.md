@@ -66,7 +66,7 @@ write time.
 
 ## Units
 **No unit is assumed implicitly.**
-Units are described as strings that are compatible with [Pint](https://pint.readthedocs.io/en/stable/) terminology. The default unit registry (*i.e.* the list of acceptable units) can be found [here](https://github.com/hgrecco/pint/blob/master/pint/default_en.txt).
+Units are described as strings that are compatible with [Pint](https://pint.readthedocs.io/en/stable/) terminology. See [Pint's list of default units](https://pint.readthedocs.io/en/stable/default-units.html) for accepted units.
 
 Units must be specified:
 1. For attributes, by adding a new attribute with the suffix `_units` added to the associated attribute name.
@@ -96,7 +96,7 @@ time_origin = "YYYY-MM-DDTHH:MM:SS±HH:MM"
 time_units = "min"
 ```
 The attribute `time_origin` must follow the ISO 8601 format.
-The attribute `time_units` must be compliant with [Pint](https://pint.readthedocs.io/en/stable/) standard. The default unit registry (*i.e.* the list of acceptable units) can be found [here](https://github.com/hgrecco/pint/blob/master/pint/default_en.txt).
+The attribute `time_units` must use a time unit recognized by [Pint](https://pint.readthedocs.io/en/stable/). See [Pint's list of default units](https://pint.readthedocs.io/en/stable/default-units.html) for examples.
 
 Using this encoding, the dataset `time` is numeric (float/int) with required attributes `time_origin` (ISO) and `time_units` (Pint).
 

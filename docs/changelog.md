@@ -56,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Use model-specific input units in the Anderson 2015 rate-of-spread workflow and convert percent
   grade to a slope angle before running the model.
+- Write the latest fragment timestamp directly when joining standard files so identical inputs
+  produce identical bytes across runs.
 - Correct nearest-grid-point lookup on latitude/longitude grids and store GeoTIFF coordinates
   at pixel centers for RAVG, MTBS, and LANDFIRE.
 - Compute wind-direction bias from paired angular differences and apply the maximum angular
