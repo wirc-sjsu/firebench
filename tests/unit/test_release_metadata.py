@@ -11,10 +11,9 @@ except ModuleNotFoundError:
     import tomli as tomllib
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-# Last tagged release, which CITATION.cff describes. pyproject.toml carries the working version,
-# bumped to the next dev release right after tagging, so it may be ahead of this one.
-RELEASE_VERSION = "0.11dev2"
-RELEASE_DATE = date(2026, 9, 30)
+# CITATION.cff describes the release. pyproject.toml may be ahead during development.
+RELEASE_VERSION = "0.11.0"
+RELEASE_DATE = date(2026, 12, 28)
 ZENODO_CONCEPT_DOI = "10.5281/zenodo.15477459"
 
 
@@ -30,3 +29,8 @@ def test_release_metadata_is_consistent():
     assert citation_metadata["doi"] == ZENODO_CONCEPT_DOI
     assert docs_metadata["version"] == working_version
     assert docs_metadata["release"] == working_version
+
+    release_heading = f"## [{RELEASE_VERSION}] - {RELEASE_DATE:%Y / %m / %d}"
+    for filename in ("CHANGELOG.md", "docs/changelog.md"):
+        changelog = (REPOSITORY_ROOT / filename).read_text(encoding="utf-8")
+        assert release_heading in changelog.splitlines()

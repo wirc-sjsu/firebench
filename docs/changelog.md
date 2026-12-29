@@ -6,97 +6,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026 / 12 / 28
+
 ### Added
 
-- Support token-linked Synoptic HTTP origins, interactive setup, origin management commands,
-  explicit overrides, and ordered fallback on authorization errors.
-- Add `firebench keys` to store, list, check, and remove data-provider API keys (for example the
-  Synoptic token) with private file permissions, an explicit lookup order, and fingerprints instead
-  of printed values, plus `firebench cache info/clean` for the local download cache.
-- Add a cached HRRR surface-forecast downloader (`firebench.acquisition.hrrr`) that fetches only the
-  needed GRIB2 messages from the NOAA Open Data bucket through `.idx` byte ranges, knows each HRRR
-  version's forecast horizon, and decodes files with the optional `firebench[hrrr]` extra.
-- Add a Synoptic station time-series client that sizes time chunks under the 100,000 station-hour
-  request cap, merges and caches them, drops stations the standardizer cannot read, never logs the
-  token, and a `firebench keys check synoptic --online` token test.
-- Add hourly and 3-hourly cadence weather scoring (`firebench.benchmarks.wx_cadence`) that joins
-  model and observations on mandatory UTC top-of-hour marks, matching the nearest finite
-  observation within a tolerance, penalizing missing model marks, and excluding stations below an
-  observation-coverage floor.
-- Add an embedded HRRR weather-station adapter that writes one standard model file per forecast
-  cycle at HRRR's native hourly valid times, rotates grid-relative winds to earth, brings 10 m wind
-  to each station's sensor height with the neutral log law and HRRR roughness, declares every
-  sensor height, and records the per-station terrain-height difference.
-- Add a generic weather-forecast benchmark (`firebench.benchmarks.wx_forecast`) that scores one
-  forecast cycle on cadence tiers and lead-time bins with semantic benchmark IDs such as
-  `WX-AT-MAE-MEAN-TSO-1H-F0148`, keeps the analysis hour in a weight-0 informational group, and
-  reports variables without model data or observations as excluded instead of scoring them.
-- Show the observation `data_tier` in the score-card footer when the dataset records one.
-- Add `firebench wx init/plan/run/score`, an automated weather-forecast benchmark driven by a YAML
-  setup (bounding box and window, or a case preset such as `2021_Caldor` `H012`): Synoptic
-  observations are fetched or read from a saved payload, quality controlled in `conservative_auto`
-  mode and tagged `data_tier: provisional`, HRRR forecasts are downloaded in parallel, adapted to
-  the stations and scored per cycle, and every stage is cached so an unchanged re-run does nothing.
-- Add verification level D for benchmark runs whose observational dataset lacks a valid
-  `fb-verified-obs-dataset` certificate or cannot be verified with GPG.
-- Add an auditable Synoptic weather-QC pipeline with versioned TOML policies, deterministic action
-  IDs, candidate and final HDF5 stages, JSON manifests, text logs, and CLI process/review/finalize
-  commands.
-- Add a weather-QC GUI Actions tab for reviewer-attributed accept, reject, acknowledge, reset, edit,
-  navigation, filtering, inline optional decision comments, and finalization workflows.
-- Add an audited Station Detail control for omitting a complete station-variable dataset from the
-  finalized weather HDF5 while retaining the station and its other variables.
-- Add resolution-aware, elapsed-time frozen-sensor checks that require changing-neighbor evidence,
-  report quantization uncertainty, and retain low-confidence findings without proposing removal.
-- Add policy version 3 frozen-sensor triage, grouped sensor reviews, conservative near-certain
-  automatic corrections, contextual zero-wind handling, and a visible review-queue target.
-- Add policy version 4 risk gates for extreme and elevated zero-wind stations and required review
-  of gap, dropout, and outage findings, with structured selectors in manifest schema version 2.
-- Add policy version 5 review and conservative-auto modes, with fixed-point station or variable
-  exclusions that leave no doubtful datasets pending in unattended workflows.
-- Add policy version 6 conservative scoping, with configurable variable groups and audit-only
-  availability findings that preserve otherwise usable station measurements.
-- Add policy version 7 local-context jump detection, with configurable change, rate, and deviation
-  thresholds and range-level corrections for implausible sensor excursions.
-- Extend policy version 8 jump detection to high-confidence relative-humidity and 10-hour
-  fuel-moisture excursions while rejecting non-finite boundary evidence.
-- Add a policy version 9 neighbour-consistency check that excludes air temperature from stations
-  whose hour-paired, lapse-adjusted median bias against stations within 20 km reaches 10 °C,
-  catching biased sensors that pass bounds, frozen, and jump checks in short evaluation windows.
-- Add an Actions-to-Detail review queue with issue-period zoom, highlighted samples, grouped-range
-  navigation, in-place decisions, automatic advancement, live selection/sort synchronization, and
-  read-only audit findings.
+- **Custom benchmark cases.** Use `firebench case` to define periods and scoring families,
+  check inputs, generate model-output templates, and score a case. Families cover fire
+  perimeters, building damage, burn severity, canopy cover loss, surface weather, satellite
+  fire radiative power (FRP), and radar-observed plumes.
+- **Forecast windows.** Define the required fire arrival-time and station outputs before
+  observations arrive, then score weather and perimeters observed after the forecast is
+  received. Use `join_std_files` to combine observation fragments along time.
+- **Event catalogues.** Build catalogues from MTBS, FPA FOD, and WFIGS, optionally with CAL FIRE
+  DINS structure records. Use `firebench catalogue` to score bundles on final perimeter and
+  structure loss, with per-event results and summaries by fire size class and year.
+- **Weather forecast benchmarks.** The YAML-driven `firebench wx` workflow scores HRRR, GFS,
+  NAM, and RRFS by forecast lead time at hourly or three-hourly cadence. It supports optional
+  fire-weather diagnostics, and `firebench wx stitch` combines cycles to score longer periods.
+- **Weather-station quality control.** Process Synoptic data with versioned QC policies,
+  auditable review decisions, and a conservative unattended mode. The `wx-qc` GUI supports
+  reviewing findings in context and finalizing the dataset. Download observations with
+  `firebench data synoptic` and manage provider credentials and cache with
+  `firebench keys` and `firebench cache`.
+- **Fuel moisture.** Convert NFMDB station CSV data and score fuel moisture at sampling-event,
+  daily, hourly, or native resolution with `firebench run FMC ALL`.
+- **Observation formats.** Standardize FIRMS and GOES fire detections, NEXRAD radar volumes,
+  Halo Doppler lidar scans, NLDN lightning, terrain elevation, LANDFIRE canopy products, and
+  field-experiment sensor data and soundings. Read selected KML layers or placemarks, match DINS
+  records to building footprints, and mask parts of RAVG grids.
+- **Score cards.** Compose Caldor targets from chosen KPI groups, score individual fire-perimeter
+  periods, and generate compact comparison cards that show only groups and KPIs counted in the total.
 
 ### Changed
 
-- Treat every fuel-moisture sensor as a trusted source: 10 h FMC stations enter the TSO station set
-  regardless of their sensor-height confidence and skip the model/observation height match.
-- Move the weather-station selection, requirement, run-loop, and aggregation helpers of the Caldor
-  benchmark to `firebench.benchmarks.wx_common` so other cases can reuse them; Caldor benchmark IDs
-  and results are unchanged.
-- Store weather-QC manifest references and reviewer identity in version 3 GUI sessions, add
-  version 4 frozen-sensor settings, and add version 5 triage settings while retaining older readers.
-- Keep policy-v3 weather outages, gaps, and dropouts as audit-only diagnostics for reproducibility;
-  policy v4 requires their review by default. Zero-wind range corrections affect only wind speed.
-- Compute the pending fraction from human-review actions instead of all automatic operations, use
-  contiguous finite-data coverage for neighbor evidence, and rerun zero-wind diagnostics after
-  finalization.
-- Group wind speed, direction, and gust exclusions in policy version 6 while reserving complete
-  station exclusion for source-wide, structural, time-axis, and empty-data failures.
+- The default Caldor data download is now `2026.3`. Ten-hour fuel-moisture sensors qualify as
+  trusted sources regardless of sensor-height confidence and skip the model-to-observation
+  height check.
+- The `firebench wx run` forecast download stage is named `model`. Existing `hrrr` stage
+  selections still work as an alias.
+- Generic cases score canopy cover loss across five RAVG classes and score FRP only when
+  satellite detections meet the instrument's detection limit. Radar plume scoring uses the
+  radar's times and locations, a default reflectivity threshold of 5 dBZ, and an absolute
+  model tracer threshold of 1 µg/m³. Regenerate plume templates from 0.11 development builds
+  that used a relative tracer threshold.
+- Benchmark runs with unverified observations report verification level D. Reviewed-dataset
+  certificates can be supplied by external signers.
 
 ### Fixed
 
 - Use model-specific input units in the Anderson 2015 rate-of-spread workflow and convert percent
   grade to a slope angle before running the model.
-- Penalize a missing model `wind_direction` value as the observed direction rotated 180 degrees
-  instead of a fixed out-of-range constant, which wrapped modulo 360 and could land close to the
-  true direction instead of maximizing the circular error used by the wind-direction KPI.
-- Interpret all Synoptic timestamp clock values as UTC regardless of station timezone or explicit
-  timestamp offset, preventing station-timezone shifts during standardization and weather QC.
-- Prevent Detail review advancement from failing when Matplotlib has already detached the previous
-  issue highlight during a time-series redraw.
-- Let Synoptic standardization bind provenance to an original source hash and write UTC time origins
-  while retaining each station's source timezone.
+- Correct nearest-grid-point lookup on latitude/longitude grids and store GeoTIFF coordinates
+  at pixel centers for RAVG, MTBS, and LANDFIRE.
+- Compute wind-direction bias from paired angular differences and apply the maximum angular
+  penalty to missing model directions. Interpret Synoptic timestamps consistently as UTC.
+- Repair invalid MTBS perimeter geometries, read the 2026 CAL FIRE DINS export, and associate
+  VIIRS and MODIS detections with the correct overpass.
+- Make HDF5 signing digests stable for variable-length data, including strings in satellite
+  fire-detection files.
 
 ## [0.10.0] - 2026 / 08 / 27
 
@@ -104,6 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Add standalone and period-based Caldor targets, including combinable building, perimeter, and
   weather flags discoverable through `firebench list`.
+- Add the `T` period-target flag for TSO-only Caldor weather runs while retaining `W` for TSO plus
+  zero-weight all-sources diagnostics.
 - Integrate the `firebench-adapter-common` source code into FireBench as `firebench.adapter_common`.
 - Allow `firebench data get` to resolve benchmark registry short names such as `2021_Caldor`.
 - Add verified PG&E station wind sensor-height fallback data.
@@ -139,6 +108,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Allow a downloaded legacy observation package to serve as both model and observation input for
+  a TSO smoke test without relaxing numeric sensor-height requirements for separate model files.
+- Keep static benchmark listing below half a second by deferring Caldor scientific, geospatial,
+  plotting, and PDF imports until runtime functionality is requested.
 - Pin the Hatchling build backend below 1.32 so built distributions declare a metadata
   version that Twine and PyPI accept.
 - Install the `docs` extra when building on Read the Docs, so the Sphinx extensions that
