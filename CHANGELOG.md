@@ -550,6 +550,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   station exclusion for source-wide, structural, time-axis, and empty-data failures.
 
 ### Fixed
+- Use model-specific input units in the Anderson 2015 rate-of-spread workflow and convert percent
+  grade to a slope angle before running the model.
 - Fix ambiguous API documentation links in the Halo lidar parameter types so strict documentation
   builds complete without cross-reference warnings.
 - Keep perimeter-area tests compatible with Pint's survey and international acre definitions by

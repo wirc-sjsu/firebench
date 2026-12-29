@@ -114,11 +114,11 @@ for i in range(anderson_2015_data["nb_fuel_classes"]):
         **default_inputs,
     }
 
-    # check data quality
+    # Check data quality and convert inputs to the model's units.
     input_checked = ft.check_data_quality_ros_model(final_input, ros_model)
 
     # compute rate of spread
-    rate_of_spread_from_model = ros_model.compute_ros_with_units(final_input)
+    rate_of_spread_from_model = ros_model.compute_ros_with_units(input_checked)
     expected_rate_of_spread = anderson_2015_data[svn.RATE_OF_SPREAD][i].to("m/s")
     ft.logger.debug(
         f"expected ros: {expected_rate_of_spread:.2f}, from model: {rate_of_spread_from_model:.2f}"

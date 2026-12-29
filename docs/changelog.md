@@ -86,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Use model-specific input units in the Anderson 2015 rate-of-spread workflow and convert percent
+  grade to a slope angle before running the model.
 - Penalize a missing model `wind_direction` value as the observed direction rotated 180 degrees
   instead of a fixed out-of-range constant, which wrapped modulo 360 and could land close to the
   true direction instead of maximizing the circular error used by the wind-direction KPI.
