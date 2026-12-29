@@ -1,5 +1,6 @@
 import argparse
 import copy
+import hashlib
 import json
 import re
 from h5py import File
@@ -13,6 +14,7 @@ from firebench import standardize as fs
 from firebench import metrics as fm
 from firebench import signing as fsi
 from firebench.benchmarks import c001_caldor_config as cfg
+from firebench.benchmarks import wx_common as wxc
 from firebench.plotting import plot_perimeter_contours
 import numpy as np
 from firebench import __version__ as fb_version
@@ -45,6 +47,8 @@ RETAINED_PERIOD_TARGET_PATTERNS = (
     (re.compile(r"^WX_WH(\d+)$"), "H{:03d}"),
     (re.compile(r"^FP_H(\d+)$"), "H{:03d}"),
 )
+COMPOSED_TARGET_PREFIX = "C-"
+BUILDING_DAMAGE_PATH = f"/{fs.POINTS}/building_damaged/building_damage"
 BINARY_KPI_SUFFIXES = (
     "Accuracy",
     "Precision",
@@ -83,6 +87,15 @@ STATIC_KPI_NAMES = {
         )
     },
 }
+
+
+# Weather-station helpers shared with other cases (see firebench.benchmarks.wx_common)
+_log_missing_wx_station_requirements = wxc.log_missing_wx_station_requirements
+_select_weather_stations = wxc.select_weather_stations
+_model_height_compatible_selection = wxc.model_height_compatible_selection
+get_mask_from_period = wxc.get_mask_from_period
+_mask_time_window_rel = wxc.mask_time_window_rel
+_mask_time_window = wxc.mask_time_window
 
 
 # ---------------------------
@@ -129,183 +142,13 @@ def req_wx_station(
     ctx: dict,
     req_name: str,
 ):
-    ft.logger.info("Check Requirement %s", req_name)
-    bench_output = {}
-    if not list_benchmarks:
-        ft.logger.info("No benchmark to run for Requirement %s", req_name)
-        return bench_output
-
-    # Check requirement
-    periods = _wx_requirement_periods(list_benchmarks)
-    selected_stations = _weather_requirement_selected_stations(
-        obs_dataset,
-        list_benchmarks,
-        ctx,
+    return wxc.run_weather_requirement(
+        model_dataset, obs_dataset, list_benchmarks, required_datasets, ctx, req_name, BENCHMARK_FUNCTIONS
     )
-    req_ok, miss = fs.validate_h5_weather_stations_structure(
-        model_dataset,
-        obs_dataset,
-        required_datasets["variable"],
-        required_datasets["station_pattern"],
-        periods=periods,
-        selected_stations=selected_stations,
-    )
-
-    # run benchmarks
-    if req_ok:
-        ft.logger.info("Requirement %s valid", req_name)
-        _validate_selected_tso_model_heights(
-            model_dataset,
-            obs_dataset,
-            list_benchmarks,
-            ctx,
-        )
-        for bench_id in list_benchmarks:
-            ft.logger.info(f"Run Benchmark {bench_id}")
-            benchmark_result = BENCHMARK_FUNCTIONS[bench_id](model_dataset, obs_dataset, ctx)
-            if benchmark_result is None:
-                ctx.setdefault("ignored_benchmarks", set()).add(bench_id)
-                ft.logger.warning(
-                    "Benchmark %s ignored because its weather station set is empty.", bench_id
-                )
-            else:
-                bench_output[bench_id] = benchmark_result
-    else:
-        ft.logger.warning(
-            "Requirement %s not satisfied. All related benchmarks ignored. Missing item(s): %s",
-            req_name,
-            miss,
-        )
-        _log_missing_wx_station_requirements(req_name, required_datasets["variable"], miss)
-
-    return bench_output
 
 
 def _wx_requirement_periods(list_benchmarks: list[str]) -> list[tuple[datetime, datetime]]:
-    periods = []
-    for bench_id in list_benchmarks:
-        period = getattr(BENCHMARK_FUNCTIONS[bench_id], "keywords", {}).get("period")
-        if period is not None and period not in periods:
-            periods.append(period)
-    return periods
-
-
-def _log_missing_wx_station_requirements(req_name: str, variable_name: str, miss) -> None:
-    if not isinstance(miss, list):
-        ft.logger.warning(
-            "Weather station requirement %s missing variable %s: %s",
-            req_name,
-            variable_name,
-            miss,
-        )
-        return
-
-    ft.logger.warning(
-        "Weather station requirement %s missing %s for %d station(s).",
-        req_name,
-        variable_name,
-        len(miss),
-    )
-    for missing_station in miss:
-        ft.logger.warning(
-            "Weather station requirement %s missing for %s variable %s: %s",
-            req_name,
-            missing_station.get("station", "<unknown station>"),
-            missing_station.get("variable", variable_name),
-            ", ".join(missing_station.get("missing", [])),
-        )
-
-
-def _select_weather_stations(
-    obs_dataset: File,
-    variable: str,
-    period: tuple[datetime, datetime],
-    station_set: fs.WeatherStationSet,
-    ctx: dict | None = None,
-) -> dict[str, list[dict]]:
-    context = ctx if ctx is not None else {}
-    selection_cache = context.setdefault("weather_station_selections", {})
-    cache_key = (variable, period, station_set)
-    if cache_key in selection_cache:
-        return selection_cache[cache_key]
-
-    warning_cache = context.setdefault("weather_confidence_warnings", set())
-    selection = {"included": [], "excluded": []}
-    if fs.TIME_SERIES not in obs_dataset:
-        selection_cache[cache_key] = selection
-        return selection
-
-    for station in obs_dataset[fs.TIME_SERIES].keys():
-        if not station.startswith("station"):
-            continue
-
-        station_path = f"{fs.TIME_SERIES}/{station}"
-        data_path = f"{station_path}/{variable}"
-        if data_path not in obs_dataset:
-            continue
-        if not np.any(get_mask_from_period(obs_dataset, station_path, period)):
-            selection["excluded"].append(
-                {
-                    "station": station,
-                    "confidence": None,
-                    "reason": "no samples in selected period",
-                }
-            )
-            continue
-
-        confidence = fs.parse_sensor_height_confidence(
-            obs_dataset[data_path].attrs.get(fs.SENSOR_HEIGHT_CONFIDENCE_ATTRIBUTE),
-            station=station,
-            variable=variable,
-            warning_cache=warning_cache,
-        )
-        station_info = {
-            "station": station,
-            "confidence": int(confidence),
-        }
-        if fs.station_set_includes(station_set, confidence):
-            selection["included"].append(station_info)
-        else:
-            selection["excluded"].append(
-                {
-                    **station_info,
-                    "reason": f"confidence level {int(confidence)} is not eligible for TSO",
-                }
-            )
-
-    selection_cache[cache_key] = selection
-    ft.logger.info(
-        "Weather station selection: variable=%s period=%s/%s station_set=%s included=%d excluded=%d",
-        variable,
-        period[0].isoformat(),
-        period[1].isoformat(),
-        station_set.value,
-        len(selection["included"]),
-        len(selection["excluded"]),
-    )
-    for station_info in selection["included"]:
-        ft.logger.debug(
-            "Weather station included: station=%s variable=%s period=%s/%s station_set=%s " "confidence=%d",
-            station_info["station"],
-            variable,
-            period[0].isoformat(),
-            period[1].isoformat(),
-            station_set.value,
-            station_info["confidence"],
-        )
-    for station_info in selection["excluded"]:
-        ft.logger.debug(
-            "Weather station excluded: station=%s variable=%s period=%s/%s station_set=%s "
-            "confidence=%s reason=%s",
-            station_info["station"],
-            variable,
-            period[0].isoformat(),
-            period[1].isoformat(),
-            station_set.value,
-            station_info["confidence"],
-            station_info["reason"],
-        )
-    return selection
+    return wxc.weather_requirement_periods(BENCHMARK_FUNCTIONS, list_benchmarks)
 
 
 def _validate_selected_weather_confidence(
@@ -313,35 +156,13 @@ def _validate_selected_weather_confidence(
     selected_benchmarks: list[str],
     ctx: dict,
 ) -> None:
-    selections = _selected_weather_specs(selected_benchmarks)
-
-    for variable, period, station_set in selections:
-        _select_weather_stations(obs_dataset, variable, period, station_set, ctx)
-
-    if selections:
-        ft.logger.info(
-            "Validated observational sensor-height confidence for %d weather selection(s).",
-            len(selections),
-        )
+    wxc.validate_selected_weather_confidence(obs_dataset, BENCHMARK_FUNCTIONS, selected_benchmarks, ctx)
 
 
 def _selected_weather_specs(
     selected_benchmarks: list[str],
 ) -> set[tuple[str, tuple[datetime, datetime], fs.WeatherStationSet]]:
-    selections = set()
-    for bench_id in selected_benchmarks:
-        benchmark = BENCHMARK_FUNCTIONS.get(bench_id)
-        keywords = getattr(benchmark, "keywords", {}) or {}
-        if "wx_variable_name" not in keywords or "station_set" not in keywords:
-            continue
-        selections.add(
-            (
-                keywords["wx_variable_name"],
-                keywords["period"],
-                keywords["station_set"],
-            )
-        )
-    return selections
+    return wxc.selected_weather_specs(BENCHMARK_FUNCTIONS, selected_benchmarks)
 
 
 def _weather_requirement_selected_stations(
@@ -349,21 +170,9 @@ def _weather_requirement_selected_stations(
     selected_benchmarks: list[str],
     ctx: dict,
 ) -> set[str] | None:
-    selections = _selected_weather_specs(selected_benchmarks)
-    if not selections:
-        return None
-
-    selected_stations = set()
-    for variable, period, station_set in selections:
-        selection = _select_weather_stations(
-            obs_dataset,
-            variable,
-            period,
-            station_set,
-            ctx,
-        )
-        selected_stations.update(item["station"] for item in selection["included"])
-    return selected_stations
+    return wxc.weather_requirement_selected_stations(
+        obs_dataset, BENCHMARK_FUNCTIONS, selected_benchmarks, ctx
+    )
 
 
 def _validate_selected_tso_model_heights(
@@ -372,95 +181,9 @@ def _validate_selected_tso_model_heights(
     selected_benchmarks: list[str],
     ctx: dict,
 ) -> None:
-    for variable, period, station_set in _selected_weather_specs(selected_benchmarks):
-        if station_set is fs.WeatherStationSet.TSO:
-            _model_height_compatible_selection(
-                model_dataset,
-                obs_dataset,
-                variable,
-                period,
-                station_set,
-                ctx,
-            )
-
-
-def _model_height_compatible_selection(
-    model_dataset: File,
-    obs_dataset: File,
-    variable: str,
-    period: tuple[datetime, datetime],
-    station_set: fs.WeatherStationSet,
-    ctx: dict,
-) -> dict[str, list[dict]]:
-    observation_selection = _select_weather_stations(
-        obs_dataset,
-        variable,
-        period,
-        station_set,
-        ctx,
+    wxc.validate_selected_tso_model_heights(
+        model_dataset, obs_dataset, BENCHMARK_FUNCTIONS, selected_benchmarks, ctx
     )
-    if station_set is not fs.WeatherStationSet.TSO:
-        return observation_selection
-
-    validation_cache = ctx.setdefault("weather_model_height_selections", {})
-    cache_key = (variable, period, station_set)
-    if cache_key in validation_cache:
-        return validation_cache[cache_key]
-
-    selection = {
-        "included": [],
-        "excluded": list(observation_selection["excluded"]),
-    }
-    warning_cache = ctx.setdefault("weather_confidence_warnings", set())
-    for station_info in observation_selection["included"]:
-        validation = fs.validate_weather_sensor_heights(
-            obs_dataset,
-            model_dataset,
-            station=station_info["station"],
-            variable=variable,
-            warning_cache=warning_cache,
-        )
-        if validation.valid:
-            selection["included"].append(
-                {
-                    **station_info,
-                    "observation_height_m": validation.observation_height_m,
-                    "model_height_m": validation.model_height_m,
-                }
-            )
-            continue
-
-        excluded = {
-            **station_info,
-            "reason": validation.reason,
-        }
-        selection["excluded"].append(excluded)
-        ft.logger.warning(
-            "TSO station excluded: station=%s variable=%s period=%s/%s reason=%s",
-            station_info["station"],
-            variable,
-            period[0].isoformat(),
-            period[1].isoformat(),
-            validation.reason,
-        )
-
-    validation_cache[cache_key] = selection
-    validation_log_message = " ".join(
-        (
-            "TSO model-height validation: variable=%s period=%s/%s included=%d excluded=%d",
-            "tolerance=%g m",
-        )
-    )
-    ft.logger.info(
-        validation_log_message,
-        variable,
-        period[0].isoformat(),
-        period[1].isoformat(),
-        len(selection["included"]),
-        len(selection["excluded"]),
-        fs.SENSOR_HEIGHT_MATCH_TOLERANCE_METERS,
-    )
-    return selection
 
 
 # ---------------------------
@@ -474,19 +197,23 @@ def _require_positive_norm_param_m(value_norm_param_m: float) -> float:
     return value_norm_param_m
 
 
-def fire_area_final_bias_norm_param_m(observed_areas) -> float:
+def fire_area_final_bias_norm_param_m(observed_areas, relative_error: float | None = None) -> float:
+    """`relative_error` of the final observed area; FB001's AREA_RELATIVE_ERROR_AT_SCORE_50 when None."""
+    relative_error = AREA_RELATIVE_ERROR_AT_SCORE_50 if relative_error is None else relative_error
     observed_areas = np.asarray(observed_areas, dtype=float)
     if observed_areas.size == 0:
         raise ValueError("Cannot calculate fire-area normalization parameter m without observed areas.")
-    return _require_positive_norm_param_m(AREA_RELATIVE_ERROR_AT_SCORE_50 * float(observed_areas[-1]))
+    return _require_positive_norm_param_m(relative_error * float(observed_areas[-1]))
 
 
-def fire_area_rmse_norm_param_m(observed_areas) -> float:
+def fire_area_rmse_norm_param_m(observed_areas, relative_error: float | None = None) -> float:
+    """`relative_error` of the RMS observed area; FB001's AREA_RELATIVE_ERROR_AT_SCORE_50 when None."""
+    relative_error = AREA_RELATIVE_ERROR_AT_SCORE_50 if relative_error is None else relative_error
     observed_areas = np.asarray(observed_areas, dtype=float)
     if observed_areas.size == 0:
         raise ValueError("Cannot calculate fire-area normalization parameter m without observed areas.")
     observed_area_rms = float(np.sqrt(np.mean(np.square(observed_areas))))
-    return _require_positive_norm_param_m(AREA_RELATIVE_ERROR_AT_SCORE_50 * observed_area_rms)
+    return _require_positive_norm_param_m(relative_error * observed_area_rms)
 
 
 def bench_bd_generic(
@@ -495,6 +222,7 @@ def bench_bd_generic(
     ctx: dict,
     kpi_name_custom: str,
     func_cm_index: any,
+    dataset_path: str = BUILDING_DAMAGE_PATH,
 ):
     KPI_NAME = f"{kpi_name_custom}"
     KPI_NORM_PARAM_A = 0
@@ -503,10 +231,10 @@ def bench_bd_generic(
     CTX_KEY_MODEL = ("agg_bin", "building_damage", "model")
 
     binary_bd_obs = fm.ctx_get_or_compute(
-        CTX_SPEC, ctx, CTX_KEY_OBS, aggregate_building_damage_binary, obs_dataset
+        CTX_SPEC, ctx, CTX_KEY_OBS, aggregate_building_damage_binary, obs_dataset, dataset_path
     )
     binary_bd_model = fm.ctx_get_or_compute(
-        CTX_SPEC, ctx, CTX_KEY_MODEL, aggregate_building_damage_binary, model_dataset
+        CTX_SPEC, ctx, CTX_KEY_MODEL, aggregate_building_damage_binary, model_dataset, dataset_path
     )
 
     # binary_bd_obs = aggregate_building_damage_binary(obs_dataset)
@@ -554,14 +282,15 @@ def bench_fp_generic_area_final_bias(
     ctx: dict,
     period_name: str,
     list_perims: list[str],
+    projection_epsg: int = 3310,
+    relative_error: float | None = None,
 ):
     KPI_NAME = f"Final Burn Area Bias"
-    EPSG_PROJ = 3310
 
-    area_obs = area_from_list(obs_dataset, [list_perims[-1]], EPSG_PROJ).to("acre")
-    area_model = area_from_list(model_dataset, [list_perims[-1]], EPSG_PROJ).to("acre")
+    area_obs = area_from_list(obs_dataset, [list_perims[-1]], projection_epsg).to("acre")
+    area_model = area_from_list(model_dataset, [list_perims[-1]], projection_epsg).to("acre")
     rslt = fm.stats.bias(area_model.magnitude, area_obs.magnitude)
-    value_norm_param_m = fire_area_final_bias_norm_param_m(area_obs.magnitude)
+    value_norm_param_m = fire_area_final_bias_norm_param_m(area_obs.magnitude, relative_error)
 
     ft.logger.info("%s: %f", KPI_NAME, rslt)
     ft.logger.info("%s normalization parameter m: %f acres", KPI_NAME, value_norm_param_m)
@@ -579,13 +308,13 @@ def bench_fp_generic_area(
     period_name: str,
     list_perims: list[str],
     func: any,
+    projection_epsg: int = 3310,
+    relative_error: float | None = None,
 ):
-    EPSG_PROJ = 3310
-
-    area_obs = area_from_list(obs_dataset, list_perims, EPSG_PROJ).to("acre")
-    area_model = area_from_list(model_dataset, list_perims, EPSG_PROJ).to("acre")
+    area_obs = area_from_list(obs_dataset, list_perims, projection_epsg).to("acre")
+    area_model = area_from_list(model_dataset, list_perims, projection_epsg).to("acre")
     rslt = func(area_model.magnitude, area_obs.magnitude)
-    value_norm_param_m = fire_area_rmse_norm_param_m(area_obs.magnitude)
+    value_norm_param_m = fire_area_rmse_norm_param_m(area_obs.magnitude, relative_error)
 
     ft.logger.info("%s: %f", kpi_name_custom, rslt)
     ft.logger.info("%s normalization parameter m: %f acres", kpi_name_custom, value_norm_param_m)
@@ -604,6 +333,7 @@ def bench_fp_generic_index(
     list_perims: list[str],
     func_index: any,
     func_index_rslt_agg: any,
+    projection: str = "EPSG:5070",
 ):
     KPI_NAME = f"{kpi_name_custom} Index"
     KPI_NORM_PARAM_A = 0
@@ -615,7 +345,7 @@ def bench_fp_generic_index(
                 model_dataset,
                 obs_dataset,
                 list_perims,
-                projection="EPSG:5070",
+                projection=projection,
             )
         )
     )
@@ -679,6 +409,7 @@ def bench_wx_generic_index(
     station_set: fs.WeatherStationSet,
 ):
     PENALTY_VALUE = -1e6
+    CIRCULAR_PENALTY_OFFSET_DEG = 180.0
     metric_rslt = []
     selection = _model_height_compatible_selection(
         model_dataset,
@@ -711,14 +442,22 @@ def bench_wx_generic_index(
             fs.read_quantity_from_fb_dataset(data_path, model_dataset).to(common_unit).magnitude[mask_model]
         )
 
-        # replace nan values in model by unrealistic value to severely penalize nans in model
+        # Replace nan values in model to severely penalize nans in model. A fixed out-of-range
+        # value works for bounded/linear variables, but wind_direction is circular: an arbitrary
+        # constant wraps modulo 360 degree and can land close to the true direction instead of far
+        # from it. Penalize wind_direction nans as the worst-case circular error instead: exactly
+        # opposite the observed direction at that same timestamp.
         if any(np.isnan(var_model)):
             ft.logger.warning(
                 "Nans found in model dataset for station %s and variable %s. Nans replaced by unrealistic value.",
                 station,
                 wx_variable_name,
             )
-            var_model[np.isnan(var_model)] = PENALTY_VALUE
+            nan_mask = np.isnan(var_model)
+            if wx_variable_name == "wind_direction":
+                var_model[nan_mask] = (var_obs[nan_mask] + CIRCULAR_PENALTY_OFFSET_DEG) % 360.0
+            else:
+                var_model[nan_mask] = PENALTY_VALUE
 
         metric_rslt.append(metric_func(var_model, var_obs))
 
@@ -1895,6 +1634,83 @@ def resolve_benchmark_target(benchmark_target: str) -> str:
     return canonical_target
 
 
+def _period_ref(period_name: str) -> dict:
+    """The target spelling and bounds of a curated (`W2`) or HRRR (`WH13`) period."""
+    selector = (
+        f"H{int(period_name.removeprefix('WH')):03d}"
+        if period_name.startswith("WH")
+        else f"P{int(period_name.removeprefix('W')):02d}"
+    )
+    start, end = _target_period(selector)
+    return {"target": selector, "start": start, "end": end}
+
+
+def describe_composable_groups() -> list[dict]:
+    """
+    Describe every KPI group a score card can be composed of, in registry order.
+
+    Each entry gives the group `name` (the key `compose_target` takes), its `kind` (the flag of
+    `KPI_GROUP_CATEGORIES`), its `period` (None for a group that covers the whole event), the
+    weather `variable` it scores (None for the others), its `weight`, and its KPIs with their weights.
+    """
+    build_registries()
+    weather = {}
+    for period_set in cfg.WX_PERIOD_SETS:
+        for variable_spec in cfg.WX_VARIABLE_SPECS:
+            for period_name in period_set["periods"]:
+                weather[f"{variable_spec['group_label']} {period_name}"] = (variable_spec, period_name)
+    curated_perimeters = {
+        f"Fire Perimeter {period_name}": period_name for period_name in cfg.CURATED_PERIODS
+    }
+
+    groups = []
+    for group_name, group in GROUPS.items():
+        kind, label = _group_category(group_name)
+        variable = None
+        if group_name in weather:
+            variable_spec, period_name = weather[group_name]
+            variable = variable_spec["variable"]
+            label = variable_spec["label"]
+            period = _period_ref(period_name)
+        elif group_name in curated_perimeters:
+            period = _period_ref(curated_perimeters[group_name])
+        elif group_name.startswith("FP_H"):
+            period = _period_ref(f"WH{group_name.removeprefix('FP_H')}")
+        else:
+            period = None
+        groups.append(
+            {
+                "name": group_name,
+                "label": label,
+                "kind": kind,
+                "period": period,
+                "variable": variable,
+                "weight": group["weight"],
+                "kpis": dict(group["benchmarks"]),
+            }
+        )
+    return groups
+
+
+def compose_target(group_names: list[str]) -> str:
+    """
+    Register an aggregation scheme made of the given KPI groups, with their own weights, and return its name.
+
+    The name is derived from the set of groups, so the same selection always gives the same target.
+    The registries must have been built. An empty selection or an unknown group is refused.
+    """
+    selected = set(group_names)
+    if not selected:
+        raise ValueError("A composed target needs at least one KPI group.")
+    unknown = sorted(selected - GROUPS.keys())
+    if unknown:
+        raise ValueError(f"Unknown KPI group(s): {', '.join(unknown)}.")
+    digest = hashlib.sha256("\n".join(sorted(selected)).encode("utf-8")).hexdigest()
+    target = f"{COMPOSED_TARGET_PREFIX}{digest[:12]}"
+    AGGREGATION[target] = _copy_groups([group_name for group_name in GROUPS if group_name in selected])
+    return target
+
+
 def create_aggregation_schemes():
     curated_period_names = list(cfg.CURATED_PERIODS.keys())
     hrrr_period_names = list(cfg.HRRR_PERIODS.keys())
@@ -1929,6 +1745,9 @@ def create_aggregation_schemes():
         "Canopy Cover Loss": GROUPS["Canopy Cover Loss"].copy(),
     }
     AGGREGATION["FP"] = _copy_groups([f"Fire Perimeter W{period_number}" for period_number in range(1, 5)])
+    for i in range(1, 5):
+        AGGREGATION[f"FP{i}"] = _copy_groups([f"Fire Perimeter W{i}"])
+
     AGGREGATION["CDI"] = {
         "Building Damage": GROUPS["Building Damage"].copy(),
     }
@@ -2042,30 +1861,9 @@ def run_all_benchmarks(
     rslt = {"benchmarks": {}}
     ctx = {"ignored_benchmarks": set()}
     with File(obs_dataset_path, "r") as obs_dataset, File(model_dataset_path, "r") as model_dataset:
-        fs.validate_h5_std(obs_dataset)
-        fs.validate_h5_std(model_dataset)
-        for input_name, dataset in (
-            ("observational", obs_dataset),
-            ("model", model_dataset),
-        ):
-            valid, issue = fs.validate_h5_referenced_files(dataset)
-            if not valid:
-                raise ValueError(f"Invalid {input_name} referenced asset: {issue}")
-
+        wxc.validate_benchmark_inputs(obs_dataset, model_dataset)
         _validate_selected_weather_confidence(obs_dataset, list_bench, ctx)
-
-        for req_name, req_dict in REQUIREMENTS.items():
-            # filter list benchmarks
-            list_filtered = [bench for bench in req_dict["benchmarks"] if bench in list_bench]
-            ft.logger.debug(
-                "Filtered list of benchmarks to run with current requirement: %s", list_filtered
-            )
-            rslt["benchmarks"] = ft.merge_dictionaries(
-                rslt["benchmarks"],
-                req_dict["main"](
-                    model_dataset, obs_dataset, list_filtered, req_dict["required_datasets"], ctx
-                ),
-            )
+        rslt["benchmarks"] = wxc.run_requirements(model_dataset, obs_dataset, REQUIREMENTS, list_bench, ctx)
 
     ignored_benchmarks = ctx["ignored_benchmarks"]
     raise_if_selected_benchmarks_missing(rslt["benchmarks"], list_bench, ignored_benchmarks)
@@ -2076,11 +1874,7 @@ def run_all_benchmarks(
 
 
 def get_benchmark_requirements() -> dict[str, list[str]]:
-    benchmark_requirements = {}
-    for req_name, req_dict in REQUIREMENTS.items():
-        for bench_id in req_dict["benchmarks"]:
-            benchmark_requirements.setdefault(bench_id, []).append(req_name)
-    return benchmark_requirements
+    return wxc.benchmark_requirements(REQUIREMENTS)
 
 
 def raise_if_selected_benchmarks_missing(
@@ -2088,29 +1882,8 @@ def raise_if_selected_benchmarks_missing(
     list_bench: list[str],
     ignored_benchmarks: set[str] | None = None,
 ) -> None:
-    ignored = ignored_benchmarks or set()
-    missing_benchmarks = [
-        bench_id for bench_id in list_bench if bench_id not in benchmark_results and bench_id not in ignored
-    ]
-    if not missing_benchmarks:
-        return
-
-    benchmark_requirements = get_benchmark_requirements()
-    missing_details = [
-        f"{bench_id} ({'/'.join(benchmark_requirements.get(bench_id, ['unknown requirement']))})"
-        for bench_id in missing_benchmarks
-    ]
-    visible_details = ", ".join(missing_details[:10])
-    if len(missing_details) > 10:
-        visible_details = f"{visible_details}, ... {len(missing_details) - 10} more"
-
-    ft.logger.error(
-        "Selected benchmarks did not run, probably because their input requirement was not satisfied: %s",
-        visible_details,
-    )
-    raise KeyError(
-        "Selected benchmark results missing before aggregation: "
-        f"{visible_details}. Check the requirement warning above for the missing HDF5 input."
+    wxc.raise_if_selected_benchmarks_missing(
+        benchmark_results, list_bench, ignored_benchmarks, REQUIREMENTS
     )
 
 
@@ -2124,75 +1897,28 @@ def aggregate_scores(benchmark_results, agg_scheme, ignored_benchmarks: set[str]
             "Selected aggregation scheme not available. See documentation for available agg scheme"
         )
 
-    scheme = AGGREGATION[agg_scheme]
-    ignored = ignored_benchmarks or set()
-
-    benchmark_results["score_card"] = {
-        "Scheme": scheme,
-    }
-    # Get Score per group
-    for group in scheme.keys():
-        group_score = 0
-        group_sum_weight = 0
-        group_bench = scheme[group]["benchmarks"]
-        for bench_id in group_bench.keys():
-            if bench_id in ignored:
-                ft.logger.info(
-                    "Benchmark ID %s is ignored and does not contribute to group %s.",
-                    bench_id,
-                    group,
-                )
-                continue
-            if bench_id not in benchmark_results["benchmarks"].keys():
-                ft.logger.error("Benchmark ID: %s required for aggregation scheme not found.", bench_id)
-                raise KeyError(f"Benchmark result missing for aggregation: {bench_id}. Check log")
-            group_score += benchmark_results["benchmarks"][bench_id]["Score"] * group_bench[bench_id]
-            group_sum_weight += group_bench[bench_id]
-            # print(bench_id, benchmark_results["benchmarks"][bench_id]["Score"],  group_bench[bench_id])
-        if group_sum_weight == 0:
-            ft.logger.warning("Group %s ignored because it has no eligible weighted KPI.", group)
-            continue
-        benchmark_results["score_card"][f"Score {group}"] = group_score / group_sum_weight
-        ft.logger.info(
-            "Score for group: %s = %.2f", group, benchmark_results["score_card"][f"Score {group}"]
-        )
-
-    # Get Total Score
-    total_score = 0
-    total_sum_weight = 0
-    for group in scheme.keys():
-        score_key = f"Score {group}"
-        if score_key not in benchmark_results["score_card"]:
-            continue
-        total_score += benchmark_results["score_card"][score_key] * scheme[group]["weight"]
-        total_sum_weight += scheme[group]["weight"]
-    if total_sum_weight:
-        benchmark_results["score_card"]["Score Total"] = total_score / total_sum_weight
-        ft.logger.info("Total Score = %.2f", benchmark_results["score_card"]["Score Total"])
-    else:
-        ft.logger.warning("Total score ignored because no eligible weighted group remains.")
-
-    benchmark_results["score_card"]["aggregation_scheme_name"] = agg_scheme
-    benchmark_results["score_card"]["benchmark_target_name"] = agg_scheme
-    group_display_names = _target_group_display_names(agg_scheme)
-    if group_display_names:
-        benchmark_results["score_card"]["group_display_names"] = group_display_names
-
-    return benchmark_results
+    return wxc.aggregate_scheme_scores(
+        benchmark_results,
+        agg_scheme,
+        AGGREGATION[agg_scheme],
+        ignored_benchmarks,
+        _target_group_display_names(agg_scheme),
+    )
 
 
-def aggregate_building_damage_binary(data_file: File):
+def aggregate_building_damage_binary(data_file: File, dataset_path: str = BUILDING_DAMAGE_PATH):
     """
     Aggregates building damage classes into binary classes
-    - unburnt (0) from `No Damage`, `Affected (1-9%)`, and `Minor (10-25%)`,
-    - burnt (1) from `Major (26-50%)`, and `Destroyed (>50%)`
+    - unburnt (0) from `No Damage`, `Affected (1-9%)` or `Affected (>0-10%)`, and `Minor (10-25%)`,
+    - burnt (1) from `Major (26-50%)` or `Major (25-50%)`, and `Destroyed (>50%)`
 
+    CAL FIRE renamed two classes in 2026; both spellings are accepted.
     class `Inaccessible` is ignored.
     """
-    UNBURNT_CAT = ["No Damage", "Affected (1-9%)", "Minor (10-25%)"]
-    BURNT_CAT = ["Major (26-50%)", "Destroyed (>50%)"]
+    UNBURNT_CAT = ["No Damage", "Affected (1-9%)", "Affected (>0-10%)", "Minor (10-25%)"]
+    BURNT_CAT = ["Major (26-50%)", "Major (25-50%)", "Destroyed (>50%)"]
     binary_bd = []
-    bd = np.array(data_file[f"/{fs.POINTS}/building_damaged/building_damage"][:], dtype="U")
+    bd = np.array(data_file[dataset_path][:], dtype="U")
 
     for i in range(len(bd)):
         if str(bd[i]) in UNBURNT_CAT:
@@ -2340,103 +2066,71 @@ def area_from_list(dataset: File, list_perims: list[str], projection_epsg: int):
     return Quantity(np.array(output), "m^2")
 
 
-def get_mask_from_period(dataset: File, group_path: str, period: tuple[datetime, datetime]):
-    time_ds = dataset[group_path]["time"]
-    if "time_origin" in time_ds.attrs.keys() and "time_units" in time_ds.attrs.keys():
-        # relative time definition
-        time = time_ds[:]
-        time_origin = datetime.fromisoformat(time_ds.attrs["time_origin"])
-        time_units = time_ds.attrs["time_units"]
-    else:
-        # absolute time definition
-        time_origin = period[0]
-        time_units = "s"
-        time = np.array(
-            [
-                (
-                    datetime.fromisoformat(t.decode() if isinstance(t, bytes) else t) - time_origin
-                ).total_seconds()
-                for t in time_ds[:]
-            ]
-        )
-
-    return _mask_time_window_rel(time, time_origin, time_units, window=period, interval="closed")
+def _attr_text(value) -> str:
+    if isinstance(value, np.ndarray):
+        value = value.reshape(-1)[0] if value.size else b""
+    return value.decode() if isinstance(value, (bytes, np.bytes_)) else str(value)
 
 
-def _mask_time_window_rel(
-    time_rel: np.ndarray,
-    time_origin: datetime,
-    time_units: str,
-    window: tuple[datetime, datetime],
-    interval: str = "closed",
-) -> np.ndarray:
+def common_perimeters(model_dataset: File, obs_dataset: File) -> list[str]:
+    """Perimeter paths both files hold with a KML file and a time, in the observed time order."""
+    polygons = obs_dataset.get(fs.GEOPOLYGONS)
+    if polygons is None:
+        return []
+    times = {}
+    for name, item in polygons.items():
+        path = f"/{fs.GEOPOLYGONS}/{name}"
+        if path not in model_dataset or "rel_path" not in model_dataset[path].attrs:
+            continue
+        if "rel_path" not in item.attrs or "time" not in item.attrs:
+            continue
+        try:
+            times[path] = datetime.fromisoformat(_attr_text(item.attrs["time"]))
+        except ValueError:
+            continue
+    return sorted(times, key=times.get)
+
+
+def perimeter_values_generic(
+    model_dataset: File,
+    obs_dataset: File,
+    list_perims: list[str] | None = None,
+    projection: str = "EPSG:5070",
+    projection_epsg: int = 3310,
+) -> list[dict]:
+    """The values the perimeter KPIs aggregate, one entry per perimeter.
+
+    Each entry holds the `path`, the observed `time` as the file stores it, the Jaccard and
+    Dice-Sorensen indices (computed in `projection`), and the observed and model burnt areas
+    (`observed_area`, `model_area`, in acres, computed in `projection_epsg`). `list_perims` defaults
+    to every perimeter both files hold (`common_perimeters`).
     """
-    Create a boolean mask selecting samples whose time is within a datetime window.
+    paths = common_perimeters(model_dataset, obs_dataset) if list_perims is None else list(list_perims)
+    if not paths:
+        return []
+    jaccard = jaccard_from_list(model_dataset, obs_dataset, paths, projection=projection)
+    dice = sorensen_dice_from_list(model_dataset, obs_dataset, paths, projection=projection)
+    observed = area_from_list(obs_dataset, paths, projection_epsg).to("acre")
+    model = area_from_list(model_dataset, paths, projection_epsg).to("acre")
+    return [
+        {
+            "path": path,
+            "time": _attr_text(obs_dataset[path].attrs["time"]),
+            "jaccard": float(jaccard[index]),
+            "dice": float(dice[index]),
+            "observed_area": observed[index],
+            "model_area": model[index],
+        }
+        for index, path in enumerate(paths)
+    ]
 
-    Parameters
-    ----------
-    time_rel : np.ndarray
-        1D array of relative times from time_origin, dtype float (or float-like).
-    time_origin : datetime
-        Origin timestamp for time_rel.
-    time_units : str
-        Pint-compliant unit string for time_rel (e.g., "s", "min", "hour").
-    window : (datetime, datetime)
-        (start_dt, end_dt) datetimes defining the selection window.
-    interval : {"closed","left_closed","right_closed","open"}, default "closed"
-        Inclusivity of the endpoints:
-        - "closed":        start <= t <= end
-        - "left_closed":   start <= t <  end
-        - "right_closed":  start <  t <= end
-        - "open":          start <  t <  end
 
-    Returns
-    -------
-    np.ndarray
-        Boolean mask of shape (N,) where True indicates time within the window.
+def perimeter_values(model_dataset: File, obs_dataset: File, list_perims: list[str] | None = None):
+    """Caldor's per-perimeter values, with the projections of its perimeter KPIs.
+
+    See `perimeter_values_generic`.
     """
-    if time_rel.ndim != 1:
-        raise ValueError(f"time_rel must be 1D, got shape {time_rel.shape}")
-    if len(window) != 2:
-        raise ValueError("window must be a tuple (start_dt, end_dt)")
-
-    start_dt, end_dt = window
-    if end_dt < start_dt:
-        raise ValueError("window end_dt must be >= start_dt")
-
-    # Basic tz-consistency check: either all naive or all aware
-    origin_aware = time_origin.tzinfo is not None and time_origin.tzinfo.utcoffset(time_origin) is not None
-    start_aware = start_dt.tzinfo is not None and start_dt.tzinfo.utcoffset(start_dt) is not None
-    end_aware = end_dt.tzinfo is not None and end_dt.tzinfo.utcoffset(end_dt) is not None
-    if not (origin_aware == start_aware == end_aware):
-        raise ValueError("time_origin, start_dt, and end_dt must all be naive or all be timezone-aware")
-
-    # Convert datetime window to relative time in `time_units`
-    start_seconds = (start_dt - time_origin).total_seconds()
-    end_seconds = (end_dt - time_origin).total_seconds()
-
-    start_rel = Quantity(start_seconds, "s").to(time_units).magnitude
-    end_rel = Quantity(end_seconds, "s").to(time_units).magnitude
-
-    # Ensure float arrays for safe comparisons
-    t = np.asarray(time_rel, dtype=np.float64)
-
-    return _mask_time_window(interval, t, start_rel, end_rel)
-
-
-def _mask_time_window(
-    interval: str, t: np.ndarray[np.float64], start_t: np.ndarray[np.float64], end_t: np.ndarray[np.float64]
-):
-    if interval == "closed":
-        return (t >= start_t) & (t <= end_t)
-    if interval == "left_closed":
-        return (t >= start_t) & (t < end_t)
-    if interval == "right_closed":
-        return (t > start_t) & (t <= end_t)
-    if interval == "open":
-        return (t > start_t) & (t < end_t)
-
-    raise ValueError(f"Unknown interval={interval}")
+    return perimeter_values_generic(model_dataset, obs_dataset, list_perims, "EPSG:5070", 3310)
 
 
 def overwrite_previous_run(overwrite: bool, output_path: Path = DEFAULT_OUTPUT_PATH_JSON):
@@ -2620,7 +2314,13 @@ def run_caldor_benchmark(
     output_json: Path = DEFAULT_OUTPUT_PATH_JSON,
     score_card_report: Path = DEFAULT_SCORE_CARD_REPORT_PATH,
     score_card_full_name: bool = False,
+    groups: list[str] | None = None,
 ):
+    """
+    Score `model_output` on `benchmark_target`, or on the KPI groups listed in `groups` when given.
+
+    A list of groups is registered with `compose_target`, and the target of the results is its name.
+    """
     model_output = Path(model_output)
     obs_data = Path(obs_data)
     output_json = Path(output_json)
@@ -2650,8 +2350,35 @@ def run_caldor_benchmark(
         output_dict["evaluated_model_name"] = str(name)
     output_dict = ft.merge_dictionaries(output_dict, get_files_hash(model_output, obs_data))
 
+    output_dict["certificates_input"] = fsi.retrieve_h5_certificates(
+        obs_data,
+        model_output if sign else None,
+    )
+    observation_verification = fsi.get_observation_certificate_verification(
+        output_dict["certificates_input"]
+    )
+    if observation_verification is None:
+        certificate_error = "certificate is missing"
+    elif not observation_verification.get("valid", False):
+        certificate_error = observation_verification.get("error") or "certificate is invalid"
+    else:
+        certificate_error = None
+    if certificate_error is not None:
+        ft.logger.warning(
+            "Observational dataset %s does not have a valid %s certificate (%s); "
+            "forcing verification level %s.",
+            obs_data,
+            fsi.Certificates.FB_VERIFIED_OBS_DATASET.value,
+            certificate_error,
+            fsi.DEFAULT_VL,
+        )
+    output_dict["verification_lvl"] = fsi.compute_input_verification_lvl(output_dict["certificates_input"])
+
     build_registries()
-    aggregation_scheme = resolve_benchmark_target(benchmark_target)
+    if groups is not None:
+        aggregation_scheme = compose_target(groups)
+    else:
+        aggregation_scheme = resolve_benchmark_target(benchmark_target)
     list_bench = get_list_benchmark_with_agg(AGGREGATION, aggregation_scheme)
 
     rslt = run_all_benchmarks(model_output, aggregation_scheme, list_bench, obs_data)
@@ -2661,7 +2388,6 @@ def run_caldor_benchmark(
     signed = False
     if sign:
         key, signer = sign
-        output_dict["certificates_input"] = fsi.retrieve_h5_certificates(obs_data, model_output)
         output_dict = fsi.certify_benchmark_run(output_dict, key, signer)
         signed = True
 

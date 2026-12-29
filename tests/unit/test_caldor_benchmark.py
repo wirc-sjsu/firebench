@@ -726,6 +726,110 @@ def test_weather_benchmark_excludes_tso_model_height_mismatch(caplog, tmp_path):
     assert "does not match" in caplog.text
 
 
+def test_weather_benchmark_treats_every_fuel_moisture_sensor_as_tso(tmp_path):
+    obs_path = tmp_path / "obs.h5"
+    model_path = tmp_path / "model.h5"
+    period = c001_caldor._target_period("H013")
+    variable_name = "fuel_moisture_content_10h"
+
+    for h5_path, observational in ((obs_path, True), (model_path, False)):
+        with h5py.File(h5_path, "w") as h5:
+            for station_name, confidence, values in (
+                ("station_UNKNOWN", 0, [8.0, 9.0]),
+                ("station_PROVIDER", 1, [10.0, 11.0]),
+            ):
+                station = h5.create_group(f"time_series/{station_name}")
+                time = station.create_dataset("time", data=[0, 1])
+                time.attrs["time_origin"] = period[0].isoformat()
+                time.attrs["time_units"] = "hour"
+                variable = station.create_dataset(variable_name, data=values)
+                variable.attrs["units"] = "percent"
+                if observational:
+                    variable.attrs[c001_caldor.fs.SENSOR_HEIGHT_ATTRIBUTE] = 0.3
+                    variable.attrs[c001_caldor.fs.SENSOR_HEIGHT_UNITS_ATTRIBUTE] = "m"
+                    variable.attrs[c001_caldor.fs.SENSOR_HEIGHT_CONFIDENCE_ATTRIBUTE] = confidence
+                elif station_name == "station_PROVIDER":
+                    # Mismatched model height; the other station declares none at all.
+                    variable.attrs[c001_caldor.fs.SENSOR_HEIGHT_ATTRIBUTE] = 2
+                    variable.attrs[c001_caldor.fs.SENSOR_HEIGHT_UNITS_ATTRIBUTE] = "m"
+
+    with h5py.File(model_path, "r") as model_h5, h5py.File(obs_path, "r") as obs_h5:
+        selection = c001_caldor._model_height_compatible_selection(
+            model_h5,
+            obs_h5,
+            variable_name,
+            period,
+            c001_caldor.fs.WeatherStationSet.TSO,
+            {},
+        )
+        result = c001_caldor.bench_wx_generic_index(
+            model_h5,
+            obs_h5,
+            {},
+            kpi_name_custom="FMC 10h TSO",
+            period=period,
+            wx_variable_name=variable_name,
+            common_unit="percent",
+            metric_func=lambda model, obs: 1.0,
+            stat_func=len,
+            value_norm_param_m=5,
+            station_set=c001_caldor.fs.WeatherStationSet.TSO,
+        )
+
+    assert {item["station"] for item in selection["included"]} == {
+        "station_UNKNOWN",
+        "station_PROVIDER",
+    }
+    assert selection["excluded"] == []
+    assert result["FMC 10h TSO"] == 2
+
+
+def test_weather_benchmark_penalizes_wind_direction_nan_as_opposite_direction(tmp_path):
+    """A model nan for wind_direction must be penalized as the worst-case circular error
+    (180 degrees off the observed direction), not a fixed constant that wraps modulo 360 and
+    can land close to the true direction instead of far from it."""
+    obs_path = tmp_path / "obs.h5"
+    model_path = tmp_path / "model.h5"
+    period = c001_caldor._target_period("H013")
+
+    obs_values = [10.0, 350.0]
+    model_values = [20.0, np.nan]
+
+    for h5_path, values in ((obs_path, obs_values), (model_path, model_values)):
+        with h5py.File(h5_path, "w") as h5:
+            station = h5.create_group("time_series/station_WIND")
+            time = station.create_dataset("time", data=[0, 1])
+            time.attrs["time_origin"] = period[0].isoformat()
+            time.attrs["time_units"] = "hour"
+            variable = station.create_dataset("wind_direction", data=values)
+            variable.attrs["units"] = "degree"
+
+    captured = {}
+
+    def capture_metric(model, obs):
+        captured["model"] = np.array(model)
+        captured["obs"] = np.array(obs)
+        return 0.0
+
+    with h5py.File(model_path, "r") as model_h5, h5py.File(obs_path, "r") as obs_h5:
+        c001_caldor.bench_wx_generic_index(
+            model_h5,
+            obs_h5,
+            {},
+            kpi_name_custom="Wind direction nan penalty",
+            period=period,
+            wx_variable_name="wind_direction",
+            common_unit="degree",
+            metric_func=capture_metric,
+            stat_func=lambda values: float(np.mean(values)),
+            value_norm_param_m=45,
+            station_set=c001_caldor.fs.WeatherStationSet.ALL_SOURCES,
+        )
+
+    assert captured["model"][0] == pytest.approx(20.0)
+    assert captured["model"][1] == pytest.approx((350.0 + 180.0) % 360.0)
+
+
 def test_weather_requirement_records_ignored_empty_station_set(monkeypatch):
     monkeypatch.setattr(
         c001_caldor.fs,
@@ -1118,3 +1222,177 @@ def test_weather_benchmark_skips_missing_model_station_outside_period(tmp_path):
         )
 
     assert result["Air temp test"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "observation_verification,expected_level,warning_text",
+    [
+        (None, "VL-D", "certificate is missing"),
+        (
+            {"valid": False, "error": "verification unavailable: gpg is unavailable"},
+            "VL-D",
+            "verification unavailable: gpg is unavailable",
+        ),
+        (
+            {"valid": False, "error": "signature invalid: bad signature"},
+            "VL-D",
+            "signature invalid: bad signature",
+        ),
+        ({"valid": True, "error": None}, "VL-C", None),
+    ],
+)
+def test_run_records_observation_verification_level_and_warning(
+    monkeypatch,
+    caplog,
+    tmp_path,
+    observation_verification,
+    expected_level,
+    warning_text,
+):
+    obs_path = tmp_path / "observations.h5"
+    model_path = tmp_path / "model.h5"
+    output_path = tmp_path / "result.json"
+    scorecard_path = tmp_path / "scorecard.pdf"
+    for path in (obs_path, model_path):
+        with h5py.File(path, "w") as h5:
+            h5.attrs["version"] = "test"
+
+    obs_certificates = {}
+    if observation_verification is not None:
+        obs_certificates[c001_caldor.fsi.Certificates.FB_VERIFIED_OBS_DATASET.value] = (
+            observation_verification
+        )
+    certificate_inputs = {"from_obs_std_file": obs_certificates}
+
+    monkeypatch.setattr(
+        c001_caldor.fsi,
+        "retrieve_h5_certificates",
+        lambda _obs_path, _model_path=None: certificate_inputs,
+    )
+    monkeypatch.setattr(c001_caldor, "build_registries", lambda: None)
+    monkeypatch.setattr(c001_caldor, "resolve_benchmark_target", lambda target: target)
+    monkeypatch.setattr(c001_caldor, "get_list_benchmark_with_agg", lambda *_args: [])
+    monkeypatch.setattr(
+        c001_caldor,
+        "run_all_benchmarks",
+        lambda *_args: {
+            "benchmarks": {},
+            "score_card": {
+                "Scheme": {},
+                "Score Total": 100.0,
+                "aggregation_scheme_name": "test",
+            },
+        },
+    )
+
+    def save_scorecard(filename, *_args, **_kwargs):
+        Path(filename).write_bytes(b"scorecard")
+
+    monkeypatch.setattr(c001_caldor.fm, "save_as_table", save_scorecard)
+
+    with caplog.at_level("WARNING", logger="firebench"):
+        result = c001_caldor.run_caldor_benchmark(
+            model_path,
+            benchmark_target="test",
+            obs_data=obs_path,
+            output_json=output_path,
+            score_card_report=scorecard_path,
+        )
+
+    assert result["certificates_input"] == certificate_inputs
+    assert result["verification_lvl"] == expected_level
+    if warning_text is None:
+        assert "forcing verification level" not in caplog.text
+    else:
+        assert warning_text in caplog.text
+        assert str(obs_path) in caplog.text
+        assert "fb-verified-obs-dataset" in caplog.text
+        assert "forcing verification level VL-D" in caplog.text
+
+
+def test_describe_composable_groups_covers_every_group_once():
+    groups = c001_caldor.describe_composable_groups()
+
+    assert [group["name"] for group in groups] == list(c001_caldor.GROUPS)
+    by_name = {group["name"]: group for group in groups}
+    assert by_name["Building Damage"]["kind"] == "B"
+    assert by_name["Building Damage"]["period"] is None
+    assert by_name["Fire Perimeter W2"]["kind"] == "P"
+    assert by_name["Fire Perimeter W2"]["period"]["target"] == "P02"
+    assert by_name["FP_H13"]["period"]["target"] == "H013"
+    assert by_name["Air Temp W3"]["kind"] == "W"
+    assert by_name["Air Temp W3"]["variable"] == "air_temperature"
+    assert by_name["Air Temp W3"]["period"]["target"] == "P03"
+    assert by_name["RH WH13"]["period"]["target"] == "H013"
+    assert by_name["RH WH13"]["kpis"] == c001_caldor.GROUPS["RH WH13"]["benchmarks"]
+
+
+def test_compose_target_is_stable_and_keeps_group_weights():
+    c001_caldor.build_registries()
+
+    target = c001_caldor.compose_target(["Fire Perimeter W3", "Fire Perimeter W2", "Fire Perimeter W3"])
+
+    assert target.startswith(c001_caldor.COMPOSED_TARGET_PREFIX)
+    assert c001_caldor.compose_target(["Fire Perimeter W2", "Fire Perimeter W3"]) == target
+    assert list(c001_caldor.AGGREGATION[target]) == ["Fire Perimeter W2", "Fire Perimeter W3"]
+    assert c001_caldor.AGGREGATION[target]["Fire Perimeter W2"] == c001_caldor.GROUPS["Fire Perimeter W2"]
+    assert c001_caldor.resolve_benchmark_target(target) == target
+    assert set(c001_caldor.get_list_benchmark_with_agg(c001_caldor.AGGREGATION, target)) == set(
+        c001_caldor.GROUPS["Fire Perimeter W2"]["benchmarks"]
+    ) | set(c001_caldor.GROUPS["Fire Perimeter W3"]["benchmarks"])
+    assert c001_caldor.compose_target(["Fire Perimeter W2"]) != target
+
+
+@pytest.mark.parametrize(
+    ("groups", "message"), [([], "at least one"), (["No Such Group"], "No Such Group")]
+)
+def test_compose_target_refuses_empty_or_unknown_groups(groups, message):
+    c001_caldor.build_registries()
+
+    with pytest.raises(ValueError, match=message):
+        c001_caldor.compose_target(groups)
+
+
+def test_run_with_groups_scores_the_composed_target(monkeypatch, tmp_path):
+    obs_path = tmp_path / "observations.h5"
+    model_path = tmp_path / "model.h5"
+    for path in (obs_path, model_path):
+        with h5py.File(path, "w") as h5:
+            h5.attrs["version"] = "test"
+    monkeypatch.setattr(c001_caldor.fsi, "retrieve_h5_certificates", lambda *_args: {})
+    seen = {}
+
+    def run_all(_model, scheme, list_bench, _obs):
+        seen["scheme"] = scheme
+        seen["benchmarks"] = set(list_bench)
+        return {"benchmarks": {}, "score_card": {"Scheme": {}, "aggregation_scheme_name": scheme}}
+
+    monkeypatch.setattr(c001_caldor, "run_all_benchmarks", run_all)
+    monkeypatch.setattr(
+        c001_caldor.fm,
+        "save_as_table",
+        lambda filename, *_args, **_kwargs: Path(filename).write_bytes(b"pdf"),
+    )
+
+    c001_caldor.run_caldor_benchmark(
+        model_path,
+        benchmark_target="",
+        groups=["Fire Perimeter W2"],
+        obs_data=obs_path,
+        output_json=tmp_path / "result.json",
+        score_card_report=tmp_path / "scorecard.pdf",
+    )
+
+    assert seen["scheme"] == c001_caldor.compose_target(["Fire Perimeter W2"])
+    assert seen["benchmarks"] == set(c001_caldor.GROUPS["Fire Perimeter W2"]["benchmarks"])
+
+
+def test_binary_building_damage_accepts_the_class_names_of_2026(tmp_path):
+    names = ["No Damage", "Affected (>0-10%)", "Affected (1-9%)", "Minor (10-25%)", "Major (25-50%)"]
+    names += ["Major (26-50%)", "Destroyed (>50%)", "Inaccessible"]
+    with h5py.File(tmp_path / "damage.h5", "w") as h5:
+        h5.create_dataset("/points/building_damaged/building_damage", data=np.array(names, dtype="S"))
+
+        binary = c001_caldor.aggregate_building_damage_binary(h5)
+
+    assert binary.tolist() == [0, 0, 0, 0, 1, 1, 1]

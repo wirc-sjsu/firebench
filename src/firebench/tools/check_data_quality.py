@@ -4,6 +4,7 @@ from pint import Quantity
 from .rate_of_spread_model import RateOfSpreadModel
 from .input_info import ParameterType
 from .logging_config import logger
+from .namespace import StandardVariableNames as svn
 
 
 def check_input_completeness(input_data: dict, metadata_dict: dict):
@@ -45,6 +46,8 @@ def convert_input_data_units(input_data: dict, metadata_dict: dict) -> dict:
     """
     Convert the units of input data based on the metadata dictionary.
 
+    A ``slope_angle`` supplied as percent grade is converted to an angle using the arctangent of rise over run.
+
     Parameters
     ----------
     input_data : dict
@@ -70,7 +73,14 @@ def convert_input_data_units(input_data: dict, metadata_dict: dict) -> dict:
         std_name_metadata = item["std_name"]
         if std_name_metadata in input_data.keys():
             data: Quantity = input_data[std_name_metadata]
-            output_dict[std_name_metadata] = data.to(item["units"])
+            converted = data.to(item["units"])
+            if (
+                std_name_metadata in (svn.SLOPE_ANGLE, svn.SLOPE_ANGLE.value)
+                and data.units == "percent"
+                and converted.units != "percent"
+            ):
+                converted = np.arctan(data).to(converted.units)
+            output_dict[std_name_metadata] = converted
     return output_dict
 
 
@@ -160,8 +170,7 @@ def check_data_quality_ros_model(input_dict: dict[str, Quantity], ros_model: Rat
     Returns
     -------
     dict
-        A new dictionary with the input data checked for completeness, units converted, and values verified to be within valid ranges.
-        The values are converted to their magnitude (unitless).
+        A new dictionary of quantities converted to the model's units and checked against its valid ranges.
     """  # pylint: disable=line-too-long
 
     # Completeness check

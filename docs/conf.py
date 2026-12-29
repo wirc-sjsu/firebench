@@ -71,6 +71,13 @@ linkcheck_ignore = [
     r"Baughman_and_Albini_1980_EstMidflamWind_ocr\.pdf",
     r"https://www\.publish\.csiro\.au/.*",
 ]
+if os.environ.get("GITHUB_ACTIONS") == "true":
+    # These Caldor contributor records return HTTP 403 to GitHub Actions link checks.
+    linkcheck_ignore += [
+        r"^https://orcid\.org/0000-0001-7820-2831$",
+        r"^https://orcid\.org/0000-0003-2395-220X$",
+        r"^https://orcid\.org/0000-0003-4543-5107$",
+    ]
 
 html_logo = "_static/images/firebench_logo.png"
 html_static_path = ["_static"]

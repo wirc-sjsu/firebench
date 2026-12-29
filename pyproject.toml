@@ -4,10 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "firebench"
-version = "0.10.0"
+version = "0.11.0"
 authors = [
     {name = "Aurélien Costes", email = "aurelien.costes31@gmail.com"},
+    {name = "Muthu Kumaran Selvaraj"},
     {name = "Isaac Forrest", email = "isaac.forrest@sjsu.edu"},
+    {name = "Abtin Olaee"},
+    {name = "Camille Daum-Lobko"},
 ]
 maintainers = [
     {name = "Aurélien Costes", email = "aurelien.costes31@gmail.com"},
@@ -63,12 +66,31 @@ Discussions = "https://github.com/wirc-sjsu/firebench/discussions"
 [project.optional-dependencies]
 dev = [
     "bandit",
-    "black",
-    "pylint",
+    "black==25.1.0",
+    "pylint==3.3.7",
     "pytest",
     "pytest-cov",
     "pytest-mock",
     "shapely",
+]
+hrrr = [
+    "eccodes>=2.37",
+]
+gfs = [
+    "eccodes>=2.37",
+]
+nam = [
+    "eccodes>=2.37",
+]
+rrfs = [
+    "eccodes>=2.37",
+]
+radar = [
+    "xradar>=0.11, <1.0",
+]
+experiment = [
+    "openpyxl>=3.1, <4.0",
+    "xlrd>=2.0, <3.0",
 ]
 docs = [
     "myst-parser",

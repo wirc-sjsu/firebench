@@ -6,12 +6,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026 / 12 / 28
+
+### Added
+
+- **Custom benchmark cases.** Use `firebench case` to define periods and scoring families,
+  check inputs, generate model-output templates, and score a case. Families cover fire
+  perimeters, building damage, burn severity, canopy cover loss, surface weather, satellite
+  fire radiative power (FRP), and radar-observed plumes.
+- **Forecast windows.** Define the required fire arrival-time and station outputs before
+  observations arrive, then score weather and perimeters observed after the forecast is
+  received. Use `join_std_files` to combine observation fragments along time.
+- **Event catalogues.** Build catalogues from MTBS, FPA FOD, and WFIGS, optionally with CAL FIRE
+  DINS structure records. Use `firebench catalogue` to score bundles on final perimeter and
+  structure loss, with per-event results and summaries by fire size class and year.
+- **Weather forecast benchmarks.** The YAML-driven `firebench wx` workflow scores HRRR, GFS,
+  NAM, and RRFS by forecast lead time at hourly or three-hourly cadence. It supports optional
+  fire-weather diagnostics, and `firebench wx stitch` combines cycles to score longer periods.
+- **Weather-station quality control.** Process Synoptic data with versioned QC policies,
+  auditable review decisions, and a conservative unattended mode. The `wx-qc` GUI supports
+  reviewing findings in context and finalizing the dataset. Download observations with
+  `firebench data synoptic` and manage provider credentials and cache with
+  `firebench keys` and `firebench cache`.
+- **Fuel moisture.** Convert NFMDB station CSV data and score fuel moisture at sampling-event,
+  daily, hourly, or native resolution with `firebench run FMC ALL`.
+- **Observation formats.** Standardize FIRMS and GOES fire detections, NEXRAD radar volumes,
+  Halo Doppler lidar scans, NLDN lightning, terrain elevation, LANDFIRE canopy products, and
+  field-experiment sensor data and soundings. Read selected KML layers or placemarks, match DINS
+  records to building footprints, and mask parts of RAVG grids.
+- **Score cards.** Compose Caldor targets from chosen KPI groups, score individual fire-perimeter
+  periods, and generate compact comparison cards that show only groups and KPIs counted in the total.
+
+### Changed
+
+- The default Caldor data download is now `2026.3`. Ten-hour fuel-moisture sensors qualify as
+  trusted sources regardless of sensor-height confidence and skip the model-to-observation
+  height check.
+- The `firebench wx run` forecast download stage is named `model`. Existing `hrrr` stage
+  selections still work as an alias.
+- Generic cases score canopy cover loss across five RAVG classes and score FRP only when
+  satellite detections meet the instrument's detection limit. Radar plume scoring uses the
+  radar's times and locations, a default reflectivity threshold of 5 dBZ, and an absolute
+  model tracer threshold of 1 µg/m³. Regenerate plume templates from 0.11 development builds
+  that used a relative tracer threshold.
+- Benchmark runs with unverified observations report verification level D. Reviewed-dataset
+  certificates can be supplied by external signers.
+
+### Fixed
+
+- Use model-specific input units in the Anderson 2015 rate-of-spread workflow and convert percent
+  grade to a slope angle before running the model.
+- Write the latest fragment timestamp directly when joining standard files so identical inputs
+  produce identical bytes across runs.
+- Correct nearest-grid-point lookup on latitude/longitude grids and store GeoTIFF coordinates
+  at pixel centers for RAVG, MTBS, and LANDFIRE.
+- Compute wind-direction bias from paired angular differences and apply the maximum angular
+  penalty to missing model directions. Interpret Synoptic timestamps consistently as UTC.
+- Repair invalid MTBS perimeter geometries, read the 2026 CAL FIRE DINS export, and associate
+  VIIRS and MODIS detections with the correct overpass.
+- Make HDF5 signing digests stable for variable-length data, including strings in satellite
+  fire-detection files.
+
 ## [0.10.0] - 2026 / 08 / 27
 
 ### Added
 
 - Add standalone and period-based Caldor targets, including combinable building, perimeter, and
   weather flags discoverable through `firebench list`.
+- Add the `T` period-target flag for TSO-only Caldor weather runs while retaining `W` for TSO plus
+  zero-weight all-sources diagnostics.
 - Integrate the `firebench-adapter-common` source code into FireBench as `firebench.adapter_common`.
 - Allow `firebench data get` to resolve benchmark registry short names such as `2021_Caldor`.
 - Add verified PG&E station wind sensor-height fallback data.
@@ -47,6 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Allow a downloaded legacy observation package to serve as both model and observation input for
+  a TSO smoke test without relaxing numeric sensor-height requirements for separate model files.
+- Keep static benchmark listing below half a second by deferring Caldor scientific, geospatial,
+  plotting, and PDF imports until runtime functionality is requested.
 - Pin the Hatchling build backend below 1.32 so built distributions declare a metadata
   version that Twine and PyPI accept.
 - Install the `docs` extra when building on Read the Docs, so the Sphinx extensions that

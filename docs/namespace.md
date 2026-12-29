@@ -10,22 +10,37 @@ The Standard Variable Namespace `svn` is accessed in workflows using `from fireb
 
 ## Standard Variable Names
 
+- `ABSOLUTE_HUMIDITY`: Absolute humidity, mass of water vapour per volume of air [kg m-3]
 - `AIR_DENSITY`: Air density [kg m-3]
+- `AIR_PRESSURE`: Air pressure [Pa]
 - `AIR_TEMPERATURE`: Air temperature [K]
 - `ALPHA`: Alpha
 - `BETA`: Beta
+- `BRIGHTNESS_TEMPERATURE_MIR`: Brightness temperature in the middle infrared, e.g. VIIRS I4 or MODIS band 21/22 [K]
+- `BRIGHTNESS_TEMPERATURE_TIR`: Brightness temperature in the thermal infrared, e.g. VIIRS I5 or MODIS band 31 [K]
 - `BUILDING_RATIO_FIRE_RESISTANT`: Ratio of fire resistant building [-]
 - `BUILDING_RATIO_STRUCTURE_WOOD_BARE`: Ratio of buildings made with bare wood materials [-]
 - `BUILDING_RATIO_STRUCTURE_WOOD_MORTAR`: Ratio of buildings made with mortar [-]
 - `BUILDING_LENGTH_SEPARATION`: Building separation length [m]
 - `BUILDING_LENGTH_SIDE`: Buildings side length [m]
+- `CANOPY_COVER`: Canopy cover [%]
 - `CANOPY_DENSITY_BULK`: Canopy bulk density [kg m-3]
 - `CANOPY_HEIGHT`: Canopy height [m]
 - `CANOPY_HEIGHT_BOTTOM`: Canopy height bottom [m]
 - `CANOPY_HEIGHT_TOP`: Canopy height top [m]
+- `CO2_MASS_CONCENTRATION`: Mass concentration of carbon dioxide in air [kg m-3]
+- `DAY_NIGHT_FLAG`: Day (1) or night (0) acquisition flag (int)
+- `DEW_POINT_TEMPERATURE`: Dew point temperature [K]
 - `DIRECTION`: Direction [-]
 - `FIRE_ARRIVAL_TIME`: Fire arrival time [s]
 - `FIRE_BURN_SEVERITY`: Fire burn severity [-]
+- `FIRE_DETECTION_CONFIDENCE`: Product-native confidence of a fire detection (int)
+- `FIRE_RADIATIVE_POWER`: Fire radiative power [MW]
+- `FIRE_RADIATIVE_POWER_LOWER`: Lower bound of the fire radiative power a model gives [MW]
+- `FIRE_RADIATIVE_POWER_UPPER`: Upper bound of the fire radiative power a model gives [MW]
+- `FIRE_TEMPERATURE`: Fire temperature retrieved from a fire pixel [K]
+- `FOOTPRINT_LAT`: Latitude of the corners of a pixel footprint [deg]
+- `FOOTPRINT_LON`: Longitude of the corners of a pixel footprint [deg]
 - `FUEL_CLASS`: Fuel class (int)
 - `FUEL_CHAPARRAL_FLAG`: Fuel chaparral flag (int)
 - `FUEL_COVER`: Fuel cover [%]
@@ -73,22 +88,41 @@ The Standard Variable Namespace `svn` is accessed in workflows using `from fireb
 - `FUEL_TREE_CLASS`: Fuel tree class (int)
 - `FUEL_WIND_HEIGHT`: Fuel wind height [m]
 - `FUEL_WIND_REDUCTION_FACTOR`: Fuel wind reduction factor [-]
+- `HEAT_RELEASE_RATE_SENSIBLE`: Sensible heat a fire releases per unit time, over an area [MW]
 - `IGNITION_LENGTH`: Ignition length [m]
 - `LATITUDE`: Latitude [deg]
+- `LIDAR_ATTENUATED_BACKSCATTER`: Attenuated backscatter coefficient of a Doppler wind lidar, beta [m-1 sr-1]
+- `LIDAR_INTENSITY`: Intensity of a Doppler wind lidar return, the signal-to-noise ratio plus one [-]
+- `LIDAR_RADIAL_VELOCITY`: Radial (Doppler) velocity of the aerosol away from a lidar, as observed [m s-1]
+- `LIGHTNING_PEAK_CURRENT`: Signed peak current of a lightning stroke [kA]
+- `LIGHTNING_STROKE_COUNT`: Number of lightning strokes or strikes a record counts [-]
 - `LENGTH`: Length [m]
 - `LONGITUDE`: Longitude [deg]
 - `MAGNITUDE`: Magnitude
 - `NORMAL_SPREAD_DIR_X`: Fire front normal vector component in x direction [-]
 - `NORMAL_SPREAD_DIR_Y`: Fire front normal vector component in y direction [-]
+- `OBSERVED_FRACTION`: Fraction of an area observed by a sensor [-]
+- `PASSIVE_TRACER`: Mass concentration of a passive tracer of a model's plume [ug/m^3]
+- `PIXEL_SIZE_SCAN`: Pixel size along the scan direction [m]
+- `PIXEL_SIZE_TRACK`: Pixel size along the track direction [m]
+- `POTENTIAL_TEMPERATURE`: Potential temperature [K]
+- `RADAR_CORRELATION_COEFFICIENT`: Co-polar correlation coefficient of a weather radar, rhoHV [-]
+- `RADAR_DIFFERENTIAL_REFLECTIVITY`: Differential reflectivity of a weather radar, ZDR [dB]
+- `RADAR_RADIAL_VELOCITY`: Radial velocity of the scatterers away from a weather radar, as observed (aliased) [m s-1]
+- `RADAR_REFLECTIVITY`: Equivalent reflectivity factor of a weather radar, horizontal polarization [dBZ]
 - `RATE_OF_SPREAD`: Rate of spread [m s-1]
 - `RAVG_CANOPY_COVER_LOSS`: Rapid Assessment of Vegetation Condition After Wildfire canopy cover loss [%]
 - `RAVG_COMPOSITE_BURN_INDEX_SEVERITY`: Rapid Assessment of Vegetation Condition After Wildfire composite burn index severity [-]
 - `RAVG_LIVE_BASAL_AREA_LOSS`: Rapid Assessment of Vegetation Condition After Wildfire live basal area loss [%]
-- `RELATIVE_HUMIDITY`: Relative Humidity [m s-1]
+- `RELATIVE_HUMIDITY`: Relative Humidity [%]
 - `SLOPE_ANGLE`: Slope angle [deg]
 - `SOLAR_RADIATION`: Solar radiation [W m-2]
+- `SONIC_TEMPERATURE`: Sonic temperature of a sonic anemometer, uncorrected for humidity [K]
+- `SPECIFIC_HUMIDITY`: Specific humidity [kg kg-1]
 - `TEMPERATURE`: Temperature [K]
+- `TERRAIN_ELEVATION`: Ground elevation above mean sea level [m]
 - `TIME`: Time [s]
+- `WATER_VAPOR_MIXING_RATIO`: Water vapour mixing ratio [kg kg-1]
 - `WIND_DIRECTION`: Wind direction [deg]
 - `WIND_GUST`: Wind gust [m s-1]
 - `WIND_SPEED`: Wind [m s-1]
@@ -98,3 +132,6 @@ The Standard Variable Namespace `svn` is accessed in workflows using `from fireb
 - `X`: x coordinate [m]
 - `Y`: y coordinate [m]
 - `Z`: z coordinate [m]
+
+A thermocouple's reading is `AIR_TEMPERATURE`, or `TEMPERATURE` in the fuel, with the instrument
+named in the attribute `instrument` of its group.

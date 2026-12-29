@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import time
@@ -43,8 +44,14 @@ def test_cli_import_does_not_load_heavy_runtime_dependencies():
     (
         ["list"],
         ["list", "001"],
+        ["list", "FMC"],
+        ["list", "FMC", "ALL"],
         ["data", "list"],
         ["data", "versions", "001"],
+        ["keys", "list"],
+        ["cache", "info"],
+        ["wx", "--help"],
+        ["wx", "run", "--help"],
     ),
 )
 def test_static_list_commands_start_quickly_without_heavy_runtime_dependencies(args):
@@ -94,6 +101,9 @@ def test_wx_qc_is_registered_with_useful_help():
     assert "weather-station quality-control GUI" in command_help.output
     assert "HDF5" in command_help.output
     assert "Tk support" in command_help.output
+    assert "process" in command_help.output
+    assert "review" in command_help.output
+    assert "finalize" in command_help.output
 
 
 def _fake_registry(tmp_path, call):
@@ -1151,3 +1161,440 @@ def test_data_get_unknown_version_fails(monkeypatch, tmp_path):
     assert result.exit_code != 0
     assert "Unknown data version 'missing'" in result.output
     assert "latest, 2026.1" in result.output
+
+
+@pytest.fixture
+def origin_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("FIREBENCH_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.delenv("SYNOPTIC_TOKEN", raising=False)
+    monkeypatch.delenv("SYNOPTIC_ORIGIN", raising=False)
+    from firebench.acquisition import keys
+
+    return keys
+
+
+def test_cli_interactive_multiple_origins(origin_config):
+    result = CliRunner().invoke(
+        main,
+        ["keys", "set", "synoptic"],
+        input="token\ntoken\ny\nhttps://one.example\nhttps://two.example\n\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert origin_config.stored_origins("token") == ("https://one.example", "https://two.example")
+
+
+def test_cli_add_remove_origins_without_reentering_token(origin_config):
+    runner = CliRunner()
+    result = runner.invoke(
+        main, ["keys", "set", "synoptic", "--stdin", "--origin", "https://one.example"], input="token\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert "HTTP Origin restrictions?" not in result.output
+    result = runner.invoke(
+        main, ["keys", "origins", "add", "synoptic", "https://two.example", "https://one.example/"]
+    )
+    assert result.exit_code == 0, result.output
+    assert origin_config.stored_origins("token") == ("https://one.example", "https://two.example")
+    result = runner.invoke(main, ["keys", "origins", "remove", "synoptic", "https://one.example"])
+    assert result.exit_code == 0, result.output
+    assert origin_config.resolve_key("synoptic").value == "token"
+    result = runner.invoke(main, ["keys", "origins", "list", "synoptic"])
+    assert result.exit_code == 0 and "https://two.example" in result.output
+
+
+def test_cli_check_origin_override(origin_config, monkeypatch):
+    from firebench.acquisition import synoptic
+
+    origin_config.set_key("synoptic", "token")
+    origin_config.set_origins(["https://saved.example"])
+    calls = []
+
+    class Client:
+        def __init__(self, token, **kwargs):
+            calls.append(kwargs["origins"])
+
+        def check_token(self):
+            return "OK"
+
+    monkeypatch.setattr(synoptic, "SynopticTimeseriesClient", Client)
+    result = CliRunner().invoke(
+        main, ["keys", "check", "synoptic", "--online", "--origin", "https://explicit.example"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [("https://explicit.example",)]
+
+
+@pytest.fixture
+def _fire_cli(monkeypatch, tmp_path):
+    # pylint: disable-next=import-outside-toplevel
+    from firebench.acquisition import firms, goes_fdc, http
+
+    monkeypatch.setenv("FIREBENCH_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr(http.time, "sleep", lambda seconds: None)
+    csv = (
+        "latitude,longitude,bright_ti4,scan,track,acq_date,acq_time,satellite,instrument,confidence,version,"
+        "bright_ti5,frp,daynight,type\n38.55,-120.46,327.2,0.54,0.51,2021-08-20,918,N,VIIRS,n,2,289.8,4.3,N,0\n"
+    )
+    urls = []
+
+    class _Response:
+        def __init__(self, body):
+            self.body, self.status = body, 200
+
+        def read(self):
+            return self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def opener(request, timeout):
+        urls.append(request.full_url)
+        if "cmr.earthdata" in request.full_url:
+            return _Response(b'{"feed": {"entry": []}}')
+        if "data_availability" in request.full_url:
+            return _Response(b"data_id,min_date,max_date\nVIIRS_SNPP_SP,2012-01-20,2026-06-30\n")
+        return _Response(csv.encode())
+
+    download = firms.download_firms_bundle
+    monkeypatch.setattr(
+        firms, "download_firms_bundle", lambda *args, **kwargs: download(*args, opener=opener, **kwargs)
+    )
+    start = datetime(2021, 8, 20, 9, 1, 17, tzinfo=timezone.utc)
+    scans = [
+        goes_fdc.FdcScan(
+            "noaa-goes17",
+            f"ABI-L2-FDCC/2021/232/09/OR_ABI-L2-FDCC-M6_G17_s20212320{minute:02d}1170_e20212320{minute:02d}3550_c0.nc",
+            start.replace(minute=minute),
+            start.replace(minute=minute),
+            500_000,
+        )
+        for minute in (1, 31)
+    ]
+    monkeypatch.setattr(
+        goes_fdc, "list_fdc_scans", lambda segment, **kwargs: scans if segment.satellite == 17 else []
+    )
+    fetch = goes_fdc.fetch_fdc_scans
+    monkeypatch.setattr(
+        goes_fdc, "fetch_fdc_scans", lambda *args, **kwargs: fetch(*args, opener=opener, **kwargs)
+    )
+    return urls
+
+
+FIRE_WINDOW = [
+    "--bbox",
+    "-120.8,38.4,-119.7,39",
+    "--start",
+    "2021-08-20T00:00Z",
+    "--end",
+    "2021-08-21T00:00Z",
+]
+
+
+def test_cli_data_firms_writes_a_bundle_without_the_key(_fire_cli, monkeypatch, tmp_path):
+    monkeypatch.setenv("FIRMS_MAP_KEY", "secret-map-key-42")
+    output = tmp_path / "firms.json"
+
+    result = CliRunner().invoke(
+        main, ["data", "firms", *FIRE_WINDOW, "--streams", "viirs_snpp", "-o", str(output)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "VIIRS_SNPP_SP: 1 detections" in result.output and "viirs_snpp: 0 overpasses" in result.output
+    assert json.loads(output.read_text())["streams"] == ["viirs_snpp"]
+    assert "secret-map-key-42" not in output.read_text() and "secret-map-key-42" not in result.output
+    assert any("/secret-map-key-42/VIIRS_SNPP_SP/" in url for url in _fire_cli)
+
+
+def test_cli_data_firms_without_a_key_or_over_an_existing_file_is_refused(_fire_cli, monkeypatch, tmp_path):
+    monkeypatch.delenv("FIRMS_MAP_KEY", raising=False)
+    output = tmp_path / "firms.json"
+
+    missing = CliRunner().invoke(main, ["data", "firms", *FIRE_WINDOW, "-o", str(output)])
+    output.write_text("{}")
+    monkeypatch.setenv("FIRMS_MAP_KEY", "k")
+    existing = CliRunner().invoke(main, ["data", "firms", *FIRE_WINDOW, "-o", str(output)])
+    unknown = CliRunner().invoke(
+        main, ["data", "firms", *FIRE_WINDOW, "--streams", "goes16", "-o", str(tmp_path / "x")]
+    )
+
+    assert missing.exit_code == 1 and "firebench keys set firms" in missing.output
+    assert existing.exit_code != 0 and "already exists" in existing.output
+    assert unknown.exit_code != 0 and "--streams" in unknown.output
+    assert _fire_cli == []
+
+
+def test_cli_data_goes_fdc_dry_run_lists_the_scans_and_writes_nothing(_fire_cli, tmp_path):
+    output = tmp_path / "goes"
+
+    result = CliRunner().invoke(
+        main, ["data", "goes-fdc", *FIRE_WINDOW, "--step", "30", "-o", str(output), "--dry-run"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "noaa-goes17: 2 scans, 1 MB" in result.output and "noaa-goes16: 0 scans" in result.output
+    assert not output.exists() and _fire_cli == []
+
+
+def test_cli_data_goes_fdc_keeps_the_scans_in_the_bucket_layout(_fire_cli, tmp_path):
+    output = tmp_path / "goes"
+
+    result = CliRunner().invoke(
+        main, ["data", "goes-fdc", *FIRE_WINDOW, "--platforms", "west", "-o", str(output)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(list((output / "noaa-goes17" / "ABI-L2-FDCC").rglob("*.nc"))) == 2
+
+
+@pytest.fixture
+def _nexrad_cli(monkeypatch, tmp_path):
+    # pylint: disable-next=import-outside-toplevel
+    from firebench.acquisition import nexrad
+
+    sample = Path(__file__).resolve().parents[2] / "data" / "test" / "KDAX20210817_000309_V06_cut"
+    key = "2021/08/17/KDAX/KDAX20210817_000309_V06"
+    archive = tmp_path / "archive"
+    (archive / nexrad.BUCKET / key).parent.mkdir(parents=True)
+    (archive / nexrad.BUCKET / key).write_bytes(sample.read_bytes())
+    volumes = [
+        nexrad.NexradVolume(nexrad.BUCKET, key, "KDAX", nexrad.volume_time(key), sample.stat().st_size)
+    ]
+    listed = []
+
+    def list_volumes(icao, start, end, **kwargs):
+        listed.append(icao)
+        return volumes if icao == "KDAX" else []
+
+    monkeypatch.setattr(nexrad, "list_volumes", list_volumes)
+    monkeypatch.setattr(
+        nexrad,
+        "fetch_volumes",
+        lambda items, directory, **kwargs: nexrad.local_fetched_volumes(items, archive),
+    )
+    return listed
+
+
+NEXRAD_WINDOW = [
+    "--bbox",
+    "-120.8,38.4,-119.7,39",
+    "--start",
+    "2021-08-17T00:00Z",
+    "--end",
+    "2021-08-17T01:00Z",
+]
+
+
+def test_cli_data_nexrad_without_a_site_lists_the_sites_in_range(_nexrad_cli):
+    result = CliRunner().invoke(main, ["data", "nexrad", *NEXRAD_WINDOW])
+
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0].startswith("KDAX  Sacramento, CA: 76 km") and lines[1].startswith("KRGX")
+    assert _nexrad_cli == []
+
+
+def test_cli_data_nexrad_dry_run_lists_the_volumes_and_writes_nothing(_nexrad_cli, tmp_path):
+    output = tmp_path / "radar.h5"
+
+    result = CliRunner().invoke(
+        main, ["data", "nexrad", *NEXRAD_WINDOW, "--site", "KDAX,KRGX", "-o", str(output), "--dry-run"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "KDAX: 1 volumes, 0 MB" in result.output and "KRGX: 0 volumes" in result.output
+    assert not output.exists() and _nexrad_cli == ["KDAX", "KRGX"]
+
+
+def test_cli_data_nexrad_refuses_an_unknown_site_or_field(_nexrad_cli, tmp_path):
+    site = CliRunner().invoke(main, ["data", "nexrad", *NEXRAD_WINDOW, "--site", "KXXX"])
+    field = CliRunner().invoke(
+        main, ["data", "nexrad", *NEXRAD_WINDOW, "--site", "KDAX", "--fields", "KDP"]
+    )
+
+    assert site.exit_code != 0 and "--site" in site.output
+    assert field.exit_code != 0 and "--fields" in field.output
+    assert _nexrad_cli == []
+
+
+def test_cli_data_nexrad_writes_a_standard_file(_nexrad_cli, tmp_path):
+    pytest.importorskip("xradar")
+    output = tmp_path / "radar.h5"
+
+    result = CliRunner().invoke(
+        main,
+        ["data", "nexrad", *NEXRAD_WINDOW, "--site", "KDAX", "--fields", "DBZH,RHOHV", "-o", str(output)],
+    )
+    again = CliRunner().invoke(
+        main, ["data", "nexrad", *NEXRAD_WINDOW, "--site", "KDAX", "-o", str(output)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "KDAX: 1 volumes read, 2 sweeps" in result.output
+    import h5py  # pylint: disable=import-outside-toplevel
+
+    with h5py.File(output) as h5:
+        assert sorted(h5["/spatial_3d/radar/KDAX"]) == [
+            "azimuth",
+            "azimuth_resolution",
+            "elevation",
+            "nyquist_velocity",
+            "radar_correlation_coefficient",
+            "radar_reflectivity",
+            "range",
+            "time",
+            "volume_index",
+            "volumes",
+        ]
+    assert again.exit_code != 0 and "already exists" in again.output
+
+
+@pytest.mark.parametrize("kind", ["fixed", "array", "moving"])
+def test_experiment_template_converts_without_a_recipe(tmp_path, kind):
+    runner = CliRunner()
+    templates = tmp_path / "templates"
+    written = runner.invoke(main, ["experiment", "template", "--kind", kind, "-o", str(templates)])
+    assert written.exit_code == 0, written.output
+    output = tmp_path / "experiment.h5"
+    arguments = [
+        "experiment",
+        "convert",
+        "--sheet",
+        str(templates / "sensor_sheet.csv"),
+        str(templates / f"sensor_{kind}.csv"),
+        "-o",
+        str(output),
+    ]
+    result = runner.invoke(main, arguments)
+    assert result.exit_code == 0, result.output
+    assert f"/main_tower/sensor_{kind}: 2 samples" in result.output
+    again = runner.invoke(main, arguments)
+    assert again.exit_code != 0 and "--overwrite" in again.output
+
+
+def test_experiment_convert_names_the_file_it_cannot_read(tmp_path):
+    runner = CliRunner()
+    templates = tmp_path / "templates"
+    runner.invoke(main, ["experiment", "template", "-o", str(templates)])
+    table = templates / "sensor_fixed.csv"
+    table.write_text("time,wind_speed_u[m/s]\n2026-02-23T12:00:00,1.0\n", encoding="utf-8")
+    result = runner.invoke(
+        main,
+        [
+            "experiment",
+            "convert",
+            "--sheet",
+            str(templates / "sensor_sheet.csv"),
+            str(table),
+            "-o",
+            str(tmp_path / "x.h5"),
+        ],
+    )
+    assert result.exit_code != 0
+    assert "sensor_fixed.csv: The file's times state no UTC offset" in result.output
+
+
+def test_fmc_standardize_and_score(tmp_path):
+    from click.testing import CliRunner
+    from firebench.cli import main
+
+    source = tmp_path / "fmc.csv"
+    source.write_text(
+        "STID,DATE,FUEL_TYPE,FUEL_VARIATION,PERCENT,NAME,GACC,GROUP,LAT,LON,ELE\n"
+        "2,2024-01-01,Pine,None,100,Station,NOCC,Tahoe,39,-120,7600\n"
+    )
+    runner = CliRunner()
+    result = runner.invoke(main, ["fmc", "standardize", "--input", str(source)])
+    assert result.exit_code != 0
+    assert "timezone" in result.output
+    assert not source.with_suffix(".h5").exists()
+    args = ["fmc", "standardize", "--input", str(source), "--timezone", "America/Los_Angeles"]
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert runner.invoke(main, args).exit_code != 0
+    args = [
+        "run",
+        "FMC",
+        "ALL",
+        str(source.with_suffix(".h5")),
+        "--obs-data",
+        str(source.with_suffix(".h5")),
+        "--log-file",
+        str(tmp_path / "run.log"),
+        "--mae-half-score-pp",
+        "10",
+        "--output-json",
+        str(tmp_path / "results.json"),
+        "--score-card-report",
+        str(tmp_path / "card.pdf"),
+    ]
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+    import json
+
+    assert json.loads((tmp_path / "results.json").read_text())["score_card"]["Score Total"] == 100
+    assert runner.invoke(main, args).exit_code != 0
+
+
+def test_fmc_uses_shared_run_interface(tmp_path):
+    runner = CliRunner()
+    assert runner.invoke(main, ["fmc", "score"]).exit_code == 2
+    listed = runner.invoke(main, ["list"])
+    assert listed.exit_code == 0
+    assert "Fuel_Moisture" in listed.output
+    args = [
+        "run",
+        "Fuel_Moisture",
+        "A",
+        str(tmp_path / "model.h5"),
+        "--log-file",
+        str(tmp_path / "fmc.log"),
+    ]
+    dry_run = runner.invoke(main, args + ["--no-run"])
+    assert dry_run.exit_code == 0, dry_run.output
+    assert "FMC target: ALL" in dry_run.output
+    missing_scale = runner.invoke(main, args)
+    assert missing_scale.exit_code == 2
+    assert "--mae-half-score-pp is required" in missing_scale.output
+    missing_observations = runner.invoke(main, args + ["--mae-half-score-pp", "10"])
+    assert missing_observations.exit_code == 2
+    assert "--obs-data is required" in missing_observations.output
+    invalid_target = runner.invoke(main, ["run", "FMC", "UNKNOWN", "missing.h5"])
+    assert invalid_target.exit_code == 2
+    assert "Unknown FMC target" in invalid_target.output
+
+
+def test_fmc_multirun(tmp_path):
+    from firebench.standardize import new_std_file, standardize_nfmdb_csv
+
+    csv_path = tmp_path / "obs.csv"
+    csv_path.write_text(
+        "STID,DATE,FUEL_TYPE,FUEL_VARIATION,PERCENT,NAME,GACC,GROUP,LAT,LON,ELE\n"
+        "2,2024-01-01,Pine,None,100,Station,NOCC,Tahoe,39,-120,7600\n"
+    )
+    with new_std_file(str(tmp_path / "obs.h5"), "test") as handle:
+        standardize_nfmdb_csv(csv_path, handle, timezone="America/Los_Angeles")
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """case: FMC
+target: ALL
+obs_data: obs.h5
+mae_half_score_pp: 10
+event_tolerance_seconds: 3600
+output_dir: results
+models:
+  - name: first
+    model_output: obs.h5
+  - name: second
+    model_output: obs.h5
+"""
+    )
+    result = CliRunner().invoke(main, ["multirun", str(config)])
+    assert result.exit_code == 0, result.output
+    for model in ("first", "second"):
+        payload = json.loads((tmp_path / "results" / f"{model}_rslt.json").read_text())
+        assert payload["score_card"]["Score Total"] == 100
+        assert payload["parameters"]["mae_half_score_pp"] == 10
+    assert (tmp_path / "results" / "comparison_scorecard.pdf").exists()

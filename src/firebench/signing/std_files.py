@@ -97,53 +97,58 @@ def verify_certificates_in_h5(
         certs = f[f"/{CERTIFICATES}"]
         for cert_id in sorted(certs.keys()):
             grp = certs[cert_id]
-            payload_txt = (
-                grp["payload"][()].decode("utf-8")
-                if isinstance(grp["payload"][()], (bytes, np.bytes_))
-                else str(grp["payload"][()])
-            )
-            sig_txt = (
-                grp["signature"][()].decode("utf-8")
-                if isinstance(grp["signature"][()], (bytes, np.bytes_))
-                else str(grp["signature"][()])
-            )
-
-            public_key_armor = get_public_key(str(grp.attrs.get("key_id")))
-
-            payload = json.loads(payload_txt)
-            payload_bytes = canonical_json_bytes(payload)
-
-            # Check certificate_id matches payload hash prefix
-            payload_sha = sha256_hex(payload_bytes)
-            expected_id = short_hex(payload_sha, 32)
-
-            ok = True
+            certificate_name = str(grp.attrs.get("cert_name", cert_id))
+            payload = None
+            ok = False
             err = None
 
-            if expected_id != cert_id:
-                ok = False
-                err = f"certificate_id mismatch: expected {expected_id}, found {cert_id}"
+            try:
+                payload_value = grp["payload"][()]
+                payload_txt = (
+                    payload_value.decode("utf-8")
+                    if isinstance(payload_value, (bytes, np.bytes_))
+                    else str(payload_value)
+                )
+                signature_value = grp["signature"][()]
+                sig_txt = (
+                    signature_value.decode("utf-8")
+                    if isinstance(signature_value, (bytes, np.bytes_))
+                    else str(signature_value)
+                )
 
-            # Check subject digest binding
-            if ok and payload.get("subject_digest_sha256") != subject_digest:
-                ok = False
-                err = "subject_digest mismatch: HDF5 content changed (excluding certificates) or wrong file"
+                payload = json.loads(payload_txt)
+                certificate_name = payload["cert_name"]
+                payload_bytes = canonical_json_bytes(payload)
 
-            # Verify signature
-            if ok:
-                try:
-                    gpg_verify_detached_with_pubkey(payload_bytes, sig_txt, public_key_armor)
-                except GPGNotAvailable as e:
-                    ok = False
-                    err = f"verification unavailable: {e}"
-                except SignatureInvalid as e:
-                    ok = False
-                    err = f"signature invalid: {e}"
-                except SignatureVerificationError as e:
-                    ok = False
-                    err = f"verification error: {e}"
+                payload_sha = sha256_hex(payload_bytes)
+                expected_id = short_hex(payload_sha, 32)
+                if expected_id != cert_id:
+                    raise SignatureInvalid(
+                        f"certificate_id mismatch: expected {expected_id}, found {cert_id}"
+                    )
 
-            results[payload["cert_name"]] = {
+                if payload.get("subject_digest_sha256") != subject_digest:
+                    raise SignatureInvalid(
+                        "subject_digest mismatch: HDF5 content changed "
+                        "(excluding certificates) or wrong file"
+                    )
+
+                key_id = payload.get("key_id")
+                if not key_id:
+                    raise SignatureVerificationError("missing key_id in payload")
+                public_key_armor = get_public_key(key_id)
+                gpg_verify_detached_with_pubkey(payload_bytes, sig_txt, public_key_armor)
+                ok = True
+            except GPGNotAvailable as exc:
+                err = f"verification unavailable: {exc}"
+            except SignatureInvalid as exc:
+                err = f"signature invalid: {exc}"
+            except SignatureVerificationError as exc:
+                err = f"verification error: {exc}"
+            except (KeyError, TypeError, ValueError, UnicodeError) as exc:
+                err = f"certificate invalid: {exc}"
+
+            results[certificate_name] = {
                 "cert_id": cert_id,
                 "valid": ok,
                 "error": err,
@@ -157,11 +162,39 @@ def verify_certificates_in_h5(
 def hdf5_subject_digest_sha256(path: str, exclude_prefixes: list[str] = EXCLUDE_PREFIXES_DEFAULT) -> str:
     """
     Deterministic logical digest of an HDF5 file excluding some prefixes.
+
+    It covers the name, attributes, shape, dtype, and data of every group and dataset, and not the
+    excluded prefixes (``/certificates`` by default), so adding a certificate does not change it.
+
+    Signers outside FireBench compute this value and sign it. The digest of a given file is
+    therefore a contract: it must stay the same across FireBench versions.
     """
     h = hashlib.sha256()
     with h5py.File(path, "r") as f:
         _hash_group(h, f["/"], exclude_prefixes)
     return h.hexdigest()
+
+
+def _array_bytes(arr: np.ndarray) -> bytes:
+    """
+    Bytes of an array for the digest.
+
+    An array of objects (variable-length strings or sequences, as h5py reads them) holds pointers,
+    which change between reads: its elements are hashed instead, each preceded by its length.
+    Every other array is hashed as its C-ordered bytes.
+    """
+    if arr.dtype.kind != "O":
+        return arr.tobytes(order="C")
+    parts = []
+    for item in arr.ravel(order="C"):
+        if isinstance(item, str):
+            data = item.encode("utf-8")
+        elif isinstance(item, bytes):
+            data = item
+        else:
+            data = np.asarray(item).tobytes(order="C")
+        parts.append(len(data).to_bytes(8, "little") + data)
+    return b"".join(parts)
 
 
 def _hash_attrs(h: hashlib._hashlib.HASH, attrs: h5py.AttributeManager):
@@ -180,7 +213,7 @@ def _hash_attrs(h: hashlib._hashlib.HASH, attrs: h5py.AttributeManager):
             vb = str(v).encode("utf-8")
         else:
             arr = np.array(v)
-            vb = arr.tobytes(order="C")
+            vb = _array_bytes(arr)
             h.update(b"SHAPE\x00" + str(arr.shape).encode("utf-8") + b"\x00")
             h.update(b"DTYPE\x00" + str(arr.dtype).encode("utf-8") + b"\x00")
         h.update(vb)
@@ -204,7 +237,7 @@ def _hash_dataset(h: hashlib._hashlib.HASH, ds: h5py.Dataset):
     # For simple numeric datasets: chunk along first axis
     if ds.ndim == 0:
         data = ds[()]
-        h.update(np.array(data).tobytes(order="C"))
+        h.update(_array_bytes(np.array(data)))
         h.update(b"\x00")
         return
 
@@ -217,7 +250,7 @@ def _hash_dataset(h: hashlib._hashlib.HASH, ds: h5py.Dataset):
     for i0 in range(0, ds.shape[0], rows_per_chunk):
         i1 = min(ds.shape[0], i0 + rows_per_chunk)
         slab = ds[i0:i1, ...]
-        h.update(np.asarray(slab).tobytes(order="C"))
+        h.update(_array_bytes(np.asarray(slab)))
     h.update(b"\x00")
 
 

@@ -6,10 +6,14 @@ from .time import current_datetime_iso8601
 from .tools import VERSION_STD, validate_h5_std, merge_authors, collect_conflicts, merge_trees, logger
 
 
-def new_std_file(filepath: str, authors: str, overwrite: bool = False) -> h5py.File:
+def new_std_file(
+    filepath: str, authors: str, overwrite: bool = False, *, created_on: str | None = None
+) -> h5py.File:
     """
     Create a new file using FireBench standard.
     Return the file object.
+
+    Pass an ISO 8601 ``created_on`` value to use a known creation time. By default the current time is used.
 
     Notes
     -----
@@ -28,7 +32,9 @@ def new_std_file(filepath: str, authors: str, overwrite: bool = False) -> h5py.F
 
     h5 = h5py.File(filepath, mode="w")
     h5.attrs["FireBench_io_version"] = VERSION_STD
-    h5.attrs["created_on"] = current_datetime_iso8601(include_seconds=False)
+    h5.attrs["created_on"] = (
+        current_datetime_iso8601(include_seconds=False) if created_on is None else created_on
+    )
     h5.attrs["created_by"] = authors
 
     return h5

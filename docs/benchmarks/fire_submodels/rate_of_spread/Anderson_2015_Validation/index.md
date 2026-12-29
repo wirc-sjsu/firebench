@@ -42,6 +42,7 @@ You can generate this figure using `firebench.stats.anderson_2015_stats` using d
 ## Initial conditions and configuration
 - To add complementary data from Scott and Burgan fuel model, you need to select the category that represents at best the fuel from the Anderson 2015 dataset. To select which fuel category to use, employ the `firebench.tools.find_closest_fuel_class_by_properties` function to identify the nearest fuel category. In this benchmark, use `FUEL_LOAD_DRY_TOTAL` and `FUEL_HEIGHT`, and apply default weights to determine similarity.
 - Apply the `Baughman_generalized_wind_reduction_factor_unsheltered` method to compute the wind reduction factor, considering that the input wind measurements are taken above the vegetation canopy. 
+- Pass the quantities returned by `firebench.tools.check_data_quality_ros_model` to the model. This check converts fuel density and surface-area-to-volume ratio to the selected model's units. It converts the percent grade in Table A1 to a slope angle as `atan(grade / 100)` in radians before converting to the model's angle units.
 
 ## Metrics definition
 The accuracy of the rate of spread model is evaluated using:

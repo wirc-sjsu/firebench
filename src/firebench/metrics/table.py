@@ -1,4 +1,5 @@
 import re
+from io import BytesIO
 from pathlib import Path
 
 from matplotlib import colormaps
@@ -8,7 +9,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.units import mm
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+from reportlab.platypus import Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from ..tools import logger
 from ..signing import verify_certificate_in_dict, DEFAULT_VL, VERIFICATION_LEVEL_COLORS
@@ -33,6 +34,28 @@ SCORECARD_COLORS = {
 # no eligible station), so its group carries no weight and no score exists to display.
 NOT_SCORED_TEXT = "n/a"
 
+# How a one-page comparison chooses the KPIs it shows when more count than fit: the best and the
+# worst by mean score across the models, or the largest differences between the models.
+ONE_PAGE_RULES = ("extremes", "spread")
+
+# Layout of the comparison score card, landscape A4. The drawing and the one-page selection share it.
+COMPARISON_PAGE_SIZE = landscape(A4)
+COMPARISON_MARGIN = 12 * mm
+COMPARISON_HEADER_HEIGHT = 22 * mm
+COMPARISON_ROW_HEIGHT = 7 * mm
+COMPARISON_FOOTER_HEIGHT = 7 * mm
+
+
+def comparison_rows_per_page() -> int:
+    """Rows of one comparison page, the total score included."""
+    usable = (
+        COMPARISON_PAGE_SIZE[1]
+        - 2 * COMPARISON_MARGIN
+        - COMPARISON_HEADER_HEIGHT
+        - COMPARISON_FOOTER_HEIGHT
+    )
+    return int(usable / COMPARISON_ROW_HEIGHT + 1e-9)
+
 
 def _score_to_color(score):
     """
@@ -52,6 +75,29 @@ def _scorecard_benchmark_name(data: dict) -> str:
     return data.get("benchmark_short_name") or data.get("case_short_name") or data["case_id"]
 
 
+# A target composed of chosen KPI groups is named by a digest of them (``compose_target`` of the
+# benchmarks): a stable identifier, but no name for a reader. Titles show its groups instead.
+COMPOSED_TARGET_NAME = re.compile(r"C-[0-9a-f]{12}")
+COMPOSED_TITLE_MAX_GROUPS = 4
+
+
+def _scorecard_scheme_name(data: dict) -> str:
+    """The scheme's name for a title: a composed target's groups (a period shared by all of them
+    named once, ``Air Temp, RH W2``), or their count when more than ``COMPOSED_TITLE_MAX_GROUPS``."""
+    score_card = data["score_card"]
+    scheme_name = score_card["aggregation_scheme_name"]
+    if not COMPOSED_TARGET_NAME.fullmatch(scheme_name):
+        return scheme_name
+    names = [_scorecard_group_name(data, group_name) for group_name in score_card["Scheme"]]
+    if len(names) > COMPOSED_TITLE_MAX_GROUPS:
+        return f"{len(names)} KPI groups"
+    last_words = {name.rsplit(" ", 1)[-1] for name in names}
+    if len(names) > 1 and len(last_words) == 1 and all(" " in name for name in names):
+        (period,) = last_words
+        return f"{', '.join(name.rsplit(' ', 1)[0] for name in names)} {period}"
+    return ", ".join(names)
+
+
 def _scorecard_title(data: dict, scheme_name: str, verif_lvl: str, score: str) -> list[str]:
     return [
         f"Total Score {_scorecard_benchmark_name(data)} {scheme_name} for {data['evaluated_model_name']}",
@@ -61,8 +107,24 @@ def _scorecard_title(data: dict, scheme_name: str, verif_lvl: str, score: str) -
     ]
 
 
+def _scorecard_footer(data: dict) -> str:
+    footer = (
+        f"FireBench version: {data['firebench_version']}   "
+        f"Reference dataset version: {data['case_version']}"
+    )
+    if data.get("data_tier"):
+        footer = f"{footer}   Data tier: {data['data_tier']}"
+    return footer
+
+
 def _scorecard_group_name(data: dict, group_name: str) -> str:
-    return data.get("score_card", {}).get("group_display_names", {}).get(group_name, group_name)
+    """The group's display name, or its own name when another group of the score card shares that
+    display name (FB001 names its five weather groups of a period "Weather Stations")."""
+    names = data.get("score_card", {}).get("group_display_names", {})
+    shown = names.get(group_name, group_name)
+    if sum(1 for name in names.values() if name == shown) > 1:
+        return group_name
+    return shown
 
 
 def _scorecard_kpi_name(bench_id: str, kpi_name: str, full_name: bool = False) -> str:
@@ -72,15 +134,21 @@ def _scorecard_kpi_name(bench_id: str, kpi_name: str, full_name: bool = False) -
 
 
 def _scorecard_comparison_rows(
-    results: list[dict], include_kpis: bool = False, full_name: bool = False
+    results: list[dict],
+    include_kpis: bool = False,
+    full_name: bool = False,
+    groups: list[str] | None = None,
+    kpis: dict[str, list[str]] | None = None,
 ) -> list[tuple[str, list[float]]]:
+    """The total, then a row per group (``groups``, by default every group of the first result's
+    scheme), each followed by its KPIs: those of ``kpis`` when given, else all with ``include_kpis``."""
     first_result = results[0]
     score_card = first_result.get("score_card")
     if score_card is None:
         raise ValueError("Comparison scorecard requires aggregated benchmark results")
 
     rows = [("Total Score", [result["score_card"].get("Score Total") for result in results])]
-    for group_name in score_card["Scheme"].keys():
+    for group_name in score_card["Scheme"].keys() if groups is None else groups:
         group_content = score_card["Scheme"][group_name]
         rows.append(
             (
@@ -88,19 +156,117 @@ def _scorecard_comparison_rows(
                 [result["score_card"].get(f"Score {group_name}") for result in results],
             )
         )
-        if include_kpis:
-            for bench_id in group_content["benchmarks"].keys():
-                kpi_name = _comparison_kpi_name(results, bench_id)
-                if kpi_name is None:
-                    # The KPI was ignored for every model, so no result carries a name or a score.
-                    continue
-                rows.append(
-                    (
-                        _scorecard_kpi_name(bench_id, kpi_name, full_name=full_name),
-                        [result["benchmarks"].get(bench_id, {}).get("Score") for result in results],
-                    )
+        if kpis is not None:
+            bench_ids = kpis.get(group_name, [])
+        elif include_kpis:
+            bench_ids = list(group_content["benchmarks"].keys())
+        else:
+            bench_ids = []
+        for bench_id in bench_ids:
+            kpi_name = _comparison_kpi_name(results, bench_id)
+            if kpi_name is None:
+                # The KPI was ignored for every model, so no result carries a name or a score.
+                continue
+            rows.append(
+                (
+                    _scorecard_kpi_name(bench_id, kpi_name, full_name=full_name),
+                    _comparison_kpi_scores(results, bench_id),
                 )
+            )
     return rows
+
+
+def _comparison_kpi_scores(results: list[dict], bench_id: str) -> list[float | None]:
+    return [result["benchmarks"].get(bench_id, {}).get("Score") for result in results]
+
+
+def _counts(weight) -> bool:
+    """Whether a weight of the scheme (a number, or a dict holding ``weight``) counts in the total."""
+    if isinstance(weight, dict):
+        weight = weight.get("weight", 0)
+    return (weight or 0) > 0
+
+
+def _rank(items: list[str], scores: dict[str, list[float]], rule: str, room: int) -> tuple[list[str], str]:
+    """The ``room`` items of ``items`` a one-page rule keeps (ties keep the given order), and how."""
+    if rule == "extremes":
+        ranked = sorted(items, key=lambda item: sum(scores[item]) / len(scores[item]))
+        half = room // 2
+        return ranked[:half] + (ranked[-half:] if half else []), f"the {half} best and {half} worst"
+    ranked = sorted(items, key=lambda item: min(scores[item]) - max(scores[item]))
+    return ranked[:room], f"the {room} with the largest differences"
+
+
+def _comparison_selection(
+    results: list[dict], counted_only: bool = False, one_page: str | None = None, include_kpis: bool = False
+) -> tuple[list[str], dict[str, list[str]] | None, str]:
+    """The groups a comparison shows (score-card order), the KPIs under each (None: as
+    ``include_kpis`` says), and a note for the header saying what was kept (empty: everything).
+
+    ``counted_only`` keeps the groups and KPIs that count in the total: weight above 0 in the first
+    result's scheme, which leaves out informational lead bins (the analysis and the ``(info)`` bins)
+    and families shown for information.
+
+    ``one_page`` (a rule of ``ONE_PAGE_RULES``) keeps what counts and fits on one page: the total and
+    the groups that count, then their counted KPIs some model was scored on. When more KPIs count
+    than fit, the rule picks them, each staying under its group:
+
+    - ``"extremes"``: the x best and the x worst by mean score across the models;
+    - ``"spread"``: the largest differences, the highest score less the lowest (0 for a KPI only one
+      model was scored on).
+    """
+    if one_page is not None and one_page not in ONE_PAGE_RULES:
+        raise ValueError(f"Unknown one-page rule {one_page!r}: expected one of {', '.join(ONE_PAGE_RULES)}")
+    scheme = results[0]["score_card"]["Scheme"]
+    if one_page is None and not counted_only:
+        return list(scheme), None, ""
+    groups = [group for group in scheme if _counts(scheme[group].get("weight", 0))]
+    counted_kpis = {
+        group: [
+            bench_id
+            for bench_id, weight in scheme[group]["benchmarks"].items()
+            if _counts(weight) and _comparison_kpi_name(results, bench_id) is not None
+        ]
+        for group in groups
+    }
+    if one_page is None:
+        return groups, counted_kpis if include_kpis else {}, "only what counts in the total"
+
+    room = comparison_rows_per_page() - 1
+    if len(groups) >= room:
+        # More counted groups than rows: the rule picks groups, and no KPI fits.
+        scores = {
+            group: [
+                score
+                for score in (r["score_card"].get(f"Score {group}") for r in results)
+                if score is not None
+            ]
+            or [0.0]
+            for group in groups
+        }
+        chosen, how = _rank(groups, scores, one_page, room)
+        kept = [group for group in groups if group in chosen]
+        return kept, {}, f"1 page, counted only: {how} of the {len(groups)} groups"
+
+    scores = {}
+    for bench_ids in counted_kpis.values():
+        for bench_id in bench_ids:
+            scored = [score for score in _comparison_kpi_scores(results, bench_id) if score is not None]
+            if scored:
+                scores[bench_id] = scored
+    candidates = [
+        bench_id for bench_ids in counted_kpis.values() for bench_id in bench_ids if bench_id in scores
+    ]
+    free = room - len(groups)
+    if len(candidates) <= free:
+        chosen = set(candidates)
+        how = f"their {len(candidates)} counted KPIs"
+    else:
+        picked, rule = _rank(candidates, scores, one_page, free)
+        chosen = set(picked)
+        how = f"{rule} of their {len(candidates)} counted KPIs"
+    kpis = {group: [bench_id for bench_id in counted_kpis[group] if bench_id in chosen] for group in groups}
+    return groups, kpis, f"1 page: the {len(groups)} groups counted in the total, {how}"
 
 
 def _comparison_kpi_name(results: list[dict], bench_id: str) -> str | None:
@@ -156,25 +322,48 @@ def _draw_centered_text(
 
 
 def save_comparison_as_table(
-    filename: Path, results: list[dict], include_kpis: bool = False, full_name: bool = False
+    filename: Path,
+    results: list[dict],
+    include_kpis: bool = False,
+    full_name: bool = False,
+    counted_only: bool = False,
+    one_page: str | None = None,
+    event_name: str | None = None,
 ):
+    """Draw the score cards of ``results`` side by side, one column each, as a PDF.
+
+    ``event_name`` (the fire or the event the runs were scored on, e.g. ``Hawk Fire``) leads the title.
+
+    ``counted_only`` shows only the groups (and with ``include_kpis`` the KPIs) that count in the
+    total. ``one_page`` (a rule of ``ONE_PAGE_RULES``) shows what counts and fits on one page, and
+    chooses its own KPIs (see ``_comparison_selection``). The header then says what is shown.
+    """
     logger.info("Save multi-model comparison score card report pdf")
     if len(results) < 2:
         raise ValueError("Comparison scorecard requires at least two benchmark results")
+    if one_page is not None and include_kpis:
+        raise ValueError("A one-page comparison chooses its own KPIs: leave include_kpis out")
     if filename.suffix.lower() != ".pdf":
         filename = filename.with_suffix(".pdf")
 
-    rows = _scorecard_comparison_rows(results, include_kpis=include_kpis, full_name=full_name)
+    if results[0].get("score_card") is None:
+        raise ValueError("Comparison scorecard requires aggregated benchmark results")
+    groups, kpis, selection_note = _comparison_selection(
+        results, counted_only=counted_only, one_page=one_page, include_kpis=include_kpis
+    )
+    rows = _scorecard_comparison_rows(
+        results, include_kpis=include_kpis, full_name=full_name, groups=groups, kpis=kpis
+    )
     base_font = "Helvetica"
     bold_font = "Helvetica-Bold"
     base_font_size = 9
     total_font_size = 10
-    page_width, page_height = landscape(A4)
-    margin = 12 * mm
-    header_height = 22 * mm
+    page_width, page_height = COMPARISON_PAGE_SIZE
+    margin = COMPARISON_MARGIN
+    header_height = COMPARISON_HEADER_HEIGHT
     title_height = 9 * mm
-    row_height = 7 * mm
-    footer_height = 7 * mm
+    row_height = COMPARISON_ROW_HEIGHT
+    footer_height = COMPARISON_FOOTER_HEIGHT
     row_text_offset = 2.2 * mm
     footer_text_offset = 2.2 * mm
     usable_width = page_width - 2 * margin
@@ -192,7 +381,7 @@ def save_comparison_as_table(
     x0 = margin
     table_width = label_width + model_col_width * len(results)
     case_name = _scorecard_benchmark_name(results[0])
-    scheme_name = results[0]["score_card"]["aggregation_scheme_name"]
+    scheme_name = _scorecard_scheme_name(results[0])
     footer = (
         f"FireBench version: {results[0]['firebench_version']}   "
         f"Reference dataset version: {results[0]['case_version']}"
@@ -207,10 +396,18 @@ def save_comparison_as_table(
         pdf_canvas.setFillColor(colors.HexColor(SCORECARD_COLORS["header"]))
         pdf_canvas.rect(x0, row_start, table_width, header_height, stroke=1, fill=1)
         pdf_canvas.setFillColor(colors.white)
-        pdf_canvas.setFont(bold_font, base_font_size)
-        pdf_canvas.drawString(
-            x0 + 3 * mm, y_top_page - 8 * mm, f"FireBench comparison {case_name} {scheme_name}"
+        title = f"FireBench comparison {case_name} {scheme_name}"
+        if event_name:
+            title = f"{event_name}: {title}"
+        if selection_note:
+            title += f" ({selection_note})"
+        pdf_canvas.setFont(
+            bold_font,
+            _fit_font_size(
+                pdf_canvas, title, bold_font, table_width - 6 * mm, max_size=base_font_size, min_size=6
+            ),
         )
+        pdf_canvas.drawString(x0 + 3 * mm, y_top_page - 8 * mm, title)
         pdf_canvas.line(x0, y_top_page - title_height, x0 + table_width, y_top_page - title_height)
         pdf_canvas.setFont(bold_font, base_font_size)
         pdf_canvas.drawString(x0 + 2 * mm, row_start + 5 * mm, "Score")
@@ -328,7 +525,16 @@ def save_as_table(
     signed: bool,
     certificate_name: str,
     full_name: bool = False,
+    catalogue_scores: dict | None = None,
 ):
+    """
+    Save a score card as a PDF.
+
+    ``catalogue_scores`` (``{kpi_id: [score of each event]}``) adds the pages of a collection score
+    card of an event catalogue after the card: per family, a table of each KPI's samples, median,
+    interquartile range, and bootstrap interval, and a box plot of the events' scores. Without it the
+    report is the card alone.
+    """
     logger.info("Save data dict as score card report pdf")
     if filename.suffix.lower() != ".pdf":
         filename = filename.with_suffix(".pdf")
@@ -338,15 +544,13 @@ def save_as_table(
         SCORECARD_COLORS["row_odd"],
     ]
 
-    # Default Verification lvl
-    verif_lvl = DEFAULT_VL
+    verif_lvl = data.get("verification_lvl", DEFAULT_VL)
 
     if signed:
         # Check validity of signature
         verif = verify_certificate_in_dict(data, certificate_name)
         if not verif["valid"]:
             raise ValueError("Certificate verification failed")
-        verif_lvl = data.get("verification_lvl", DEFAULT_VL)
 
     # ------------------------------------------------------------------
     # 1) Create PDF
@@ -366,7 +570,7 @@ def save_as_table(
     scheme_name = "0"
     valid_scheme = False
     if "score_card" in data:
-        scheme_name = data["score_card"]["aggregation_scheme_name"]
+        scheme_name = _scorecard_scheme_name(data)
         valid_scheme = True
         total_score = data["score_card"].get("Score Total")
         text_table.append(
@@ -437,15 +641,7 @@ def save_as_table(
             )
 
     # footer
-    text_table.append(
-        [
-            f"FireBench version: {data['firebench_version']}   "
-            f"Reference dataset version: {data['case_version']}",
-            "",
-            "",
-            "",
-        ]
-    )
+    text_table.append([_scorecard_footer(data), "", "", ""])
 
     nb_rows = len(text_table)
 
@@ -560,4 +756,114 @@ def save_as_table(
     style = TableStyle(table_style)
     table.setStyle(style)
 
-    doc.build([table])
+    pages = _catalogue_flowables(data, catalogue_scores) if catalogue_scores is not None else []
+    doc.build([table, *pages])
+
+
+def _interval_text(summary: dict, digits: int = 3) -> str:
+    if summary["ci_low"] is None:
+        return "n/a"
+    return f"{summary['ci_low']:.{digits}g} to {summary['ci_high']:.{digits}g}"
+
+
+def _statistic_cells(summary: dict) -> list[str]:
+    if summary["median"] is None:
+        return ["n/a", "n/a", "n/a"]
+    return [
+        f"{summary['median']:.3g}",
+        f"{summary['q1']:.3g} to {summary['q3']:.3g}",
+        _interval_text(summary),
+    ]
+
+
+def _score_box_plot(kpi_names: list[str], scores: list[list[float]]) -> Image:
+    """A box plot of the events' scores of each KPI, as an in-memory PNG."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg  # pylint: disable=import-outside-toplevel
+    from matplotlib.figure import Figure  # pylint: disable=import-outside-toplevel
+
+    figure = Figure(figsize=(7.5, 3.2))
+    FigureCanvasAgg(figure)
+    axes = figure.add_subplot()
+    axes.boxplot(scores, showfliers=False)
+    axes.set_xticks(range(1, len(kpi_names) + 1))
+    axes.set_xticklabels(kpi_names, rotation=15, ha="right", fontsize=7)
+    axes.set_ylim(-5, 105)
+    axes.set_ylabel("Score of an event (0 to 100)")
+    figure.tight_layout()
+    buffer = BytesIO()
+    figure.savefig(buffer, format="png", dpi=130)
+    buffer.seek(0)
+    width = 180 * mm
+    return Image(buffer, width=width, height=width * figure.get_figheight() / figure.get_figwidth())
+
+
+def _catalogue_flowables(data: dict, scores: dict) -> list:
+    """The pages of a collection score card: per family, its KPIs' statistics and a box plot."""
+    collection = data.get("collection")
+    if not collection:
+        return []
+    styles = {"font": "Helvetica", "size": 8}
+    interval = f"{collection['bootstrap']['confidence']:.0%} CI"
+    flowables: list = [PageBreak()]
+    families: dict[str, list[tuple[str, dict]]] = {}
+    for kpi_id, block in collection["kpis"].items():
+        families.setdefault(block["family"], []).append((kpi_id, block))
+    for family, kpis in families.items():
+        coverage = collection["coverage"][family]
+        share = "n/a" if coverage["share"] is None else f"{coverage['share']:.1%}"
+        title = (
+            f"{family.replace('_', ' ').title()}: {coverage['n_given']} of {coverage['n_expected']} "
+            f"events ({share})"
+        )
+        flowables.append(Paragraph(title, _heading_style()))
+        rows = [
+            [
+                "KPI",
+                "n",
+                "Value median",
+                "Value IQR",
+                f"Value {interval}",
+                "Score median",
+                "Score IQR",
+                f"Score {interval}",
+            ]
+        ]
+        for kpi_id, block in kpis:
+            rows.append(
+                [
+                    _scorecard_kpi_name(kpi_id, block["name"]),
+                    str(block["n_samples"]),
+                    *_statistic_cells(block["value"]),
+                    *_statistic_cells(block["score"]),
+                ]
+            )
+        table = Table(rows, colWidths=[52 * mm, 10 * mm] + [21.3 * mm] * 6, repeatRows=1)
+        table.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.black),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.25, colors.HexColor(SCORECARD_COLORS["grid"])),
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(SCORECARD_COLORS["subheader"])),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                    ("FONTNAME", (0, 0), (-1, -1), styles["font"]),
+                    ("FONTSIZE", (0, 0), (-1, -1), styles["size"]),
+                    ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+                ]
+            )
+        )
+        flowables += [table, Spacer(1, 4 * mm)]
+        plotted = [(block["name"], scores[kpi_id]) for kpi_id, block in kpis if scores.get(kpi_id)]
+        if plotted:
+            flowables += [_score_box_plot([name for name, _ in plotted], [item for _, item in plotted])]
+        flowables.append(Spacer(1, 6 * mm))
+    if "no_total_reason" in data.get("score_card", {}):
+        flowables.append(
+            Paragraph(f"No total score: {data['score_card']['no_total_reason']}.", _heading_style())
+        )
+    return flowables
+
+
+def _heading_style():
+    from reportlab.lib.styles import getSampleStyleSheet  # pylint: disable=import-outside-toplevel
+
+    return getSampleStyleSheet()["Heading4"]
